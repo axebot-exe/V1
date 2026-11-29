@@ -29,6 +29,22 @@ pub fn record_sol_quote_pool(quote_mint: PubkeyBytes, dex_accounts: &[PubkeyByte
     if dex_accounts.len() < 17 || quote_mint == [0u8; 32] {
         return;
     }
+    // Reject unresolved v0 ALT slices so [0u8; 32] vaults/pools can never poison 2-hop swaps.
+    for &req_idx in &[0usize, 2, 3, 4, 7, 8, 9, 10, 15, 16] {
+        if dex_accounts.get(req_idx).copied().unwrap_or([0u8; 32]) == [0u8; 32] {
+            return;
+        }
+    }
+    if dex_accounts.len() >= 19
+        && (dex_accounts[17] == [0u8; 32] || dex_accounts[18] == [0u8; 32])
+    {
+        return;
+    }
+    let Some(quote_token_program) = dex_accounts.get(11).copied().filter(|k| {
+        *k == super::builder::SPL_TOKEN_PROGRAM_ID || *k == super::builder::TOKEN_2022_PROGRAM_ID
+    }) else {
+        return;
+    };
     let c = cache();
     if c.len() > 2_000 {
         let evict: Vec<PubkeyBytes> = c.iter().take(200).map(|e| *e.key()).collect();
@@ -36,11 +52,6 @@ pub fn record_sol_quote_pool(quote_mint: PubkeyBytes, dex_accounts: &[PubkeyByte
             c.remove(&k);
         }
     }
-    let quote_token_program = dex_accounts
-        .get(11)
-        .copied()
-        .filter(|k| *k != [0u8; 32])
-        .unwrap_or(super::builder::SPL_TOKEN_PROGRAM_ID);
     c.insert(
         quote_mint,
         CachedQuotePool {

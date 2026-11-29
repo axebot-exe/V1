@@ -278,7 +278,12 @@ impl LanderFanOut {
                     .priority_fee_lamports
                     .saturating_add(((lander_idx * 16 + idx) as u64) * 100);
 
-                let is_token_2022_mint = trigger.dex_accounts.contains(&TOKEN_2022_PROGRAM_ID);
+                let is_token_2022_mint = match trigger.venue {
+                    Venue::PumpSwap | Venue::RaydiumLaunchLab => {
+                        trigger.dex_accounts.get(11) == Some(&TOKEN_2022_PROGRAM_ID)
+                    }
+                    _ => trigger.dex_accounts.get(8) == Some(&TOKEN_2022_PROGRAM_ID),
+                };
                 let use_standalone_guard_for_pumpswap = trigger.venue == Venue::PumpSwap;
                 // Compute on-chain Pump.fun slippage cap (`min_tokens_out`) from Slot-0 x*y=k reserves
                 // so pre-pumped sniper tops (>slippage_bps above post-dev-buy price) revert with 0 SOL tip paid.

@@ -176,16 +176,15 @@ pub fn derive_seeded_pubkey(base: &PubkeyBytes, seed: &str, owner: &PubkeyBytes)
     out
 }
 
-/// Derives Solana PDA `["user_volume_accumulator", user]` under Pump.fun (`6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P`).
-/// Required on every Pump.fun Buy (`accounts[13]`) so LocalShred triggers never pass the dev's PDA (`Custom(2006)`).
-pub fn derive_pumpfun_user_volume_accumulator(user: &PubkeyBytes) -> PubkeyBytes {
+/// Derives Solana PDA `["user_volume_accumulator", user]` under any Pump program (`Pump.fun` or `PumpSwap`).
+pub fn derive_user_volume_accumulator(user: &PubkeyBytes, program_id: &PubkeyBytes) -> PubkeyBytes {
     const PDA_MARKER: &[u8] = b"ProgramDerivedAddress";
     for bump in (0u8..=255).rev() {
         let mut h = Sha256::new();
         h.update(b"user_volume_accumulator");
         h.update(user);
         h.update([bump]);
-        h.update(crate::ingest::detector::PUMPFUN_PROGRAM_ID);
+        h.update(program_id);
         h.update(PDA_MARKER);
         let digest = h.finalize();
         let mut candidate = [0u8; 32];
@@ -195,6 +194,12 @@ pub fn derive_pumpfun_user_volume_accumulator(user: &PubkeyBytes) -> PubkeyBytes
         }
     }
     *user
+}
+
+/// Derives Solana PDA `["user_volume_accumulator", user]` under Pump.fun (`6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P`).
+/// Required on every Pump.fun Buy (`accounts[13]`) so LocalShred triggers never pass the dev's PDA (`Custom(2006)`).
+pub fn derive_pumpfun_user_volume_accumulator(user: &PubkeyBytes) -> PubkeyBytes {
+    derive_user_volume_accumulator(user, &crate::ingest::detector::PUMPFUN_PROGRAM_ID)
 }
 
 /// Builds full mainnet DEX CPI account metas from the triggering KOL/Dev transaction's
@@ -233,16 +238,22 @@ pub fn build_venue_cpi_accounts(
                 .collect()
         }
         Venue::PumpSwap => {
-            // PumpSwap buy layout (17+ accounts):
+            // PumpSwap 2025/2026 buy layout (17..23 accounts):
             // [0: pool(w), 1: user(sw -> hot_wallet), 2: global_config(ro), 3: base_mint(ro),
             //  4: quote_mint(ro), 5: user_base_ata(w -> ephemeral_ata),
             //  6: user_quote_ata(w -> quote_ata), 7: pool_base_vault(w), 8: pool_quote_vault(w),
-            //  9: protocol_fee_recipient(ro), 10: protocol_fee_recipient_ata(w), ...]
+            //  9: protocol_fee_recipient(ro), 10: protocol_fee_recipient_ata(w),
+            //  17: coin_creator_vault_ata(w), 19: global_volume_accumulator(w),
+            //  20: user_volume_accumulator(w -> hot_wallet PDA)]
+            let ps_user_vol_pda = derive_user_volume_accumulator(
+                &hot_wallet,
+                &crate::ingest::detector::PUMPSWAP_PROGRAM_ID,
+            );
             dex_accounts
                 .iter()
                 .enumerate()
                 .map(|(i, &pk)| match i {
-                    0 | 7 | 8 | 10 => AccountMetaSpec { pubkey: pk, is_signer: false, is_writable: true },
+                    0 | 7 | 8 | 10 | 17 | 19 => AccountMetaSpec { pubkey: pk, is_signer: false, is_writable: true },
                     1 => AccountMetaSpec { pubkey: hot_wallet, is_signer: true, is_writable: true },
                     5 => AccountMetaSpec { pubkey: ephemeral_ata, is_signer: false, is_writable: true },
                     6 => AccountMetaSpec {
@@ -250,6 +261,7 @@ pub fn build_venue_cpi_accounts(
                         is_signer: false,
                         is_writable: true,
                     },
+                    20 => AccountMetaSpec { pubkey: ps_user_vol_pda, is_signer: false, is_writable: true },
                     _ => AccountMetaSpec { pubkey: pk, is_signer: false, is_writable: false },
                 })
                 .collect()
@@ -311,10 +323,13 @@ impl TxBuilder {
             });
         }
 
-        let direct_native_dex = std::env::var("WHAL_DIRECT_NATIVE_DEX")
-            .ok()
-            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-            .unwrap_or(false);
+        static DIRECT_NATIVE_BUY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let direct_native_dex = *DIRECT_NATIVE_BUY.get_or_init(|| {
+            std::env::var("WHAL_DIRECT_NATIVE_DEX")
+                .ok()
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                .unwrap_or(false)
+        });
 
         // ix 1: Slot-TTL guard BEFORE swap & tip so late txs abort early (~2.4k CU) and pay ZERO SWQoS tip.
         if !direct_native_dex {
@@ -352,7 +367,8 @@ impl TxBuilder {
                 ..
             } = trigger.kind
             {
-                if balance_threshold > 0 && pre_balance > balance_threshold {
+                // Skip native-SOL lamport drop assertion on non-SOL quote pools where KOL spends USDC/BONK/xStock.
+                if balance_threshold > 0 && pre_balance > balance_threshold && (is_spl_quote || trigger.quote_mint == WSOL_MINT) {
                     if is_spl_quote {
                         ixs.push(crate::exits::assert_account_data_u64(
                             "lighthouse_kol_spl_guard",
@@ -392,9 +408,17 @@ impl TxBuilder {
 
         // ix 2: ComputeBudget (always included so priority fee & CU limit are never dropped on wire)
         {
+            let effective_cu_limit = if trigger.quote_mint != WSOL_MINT
+                && trigger.venue == Venue::PumpSwap
+                && self.programs.generic_quote_program != [0u8; 32]
+            {
+                p.v1_config.compute_unit_limit.max(320_000)
+            } else {
+                p.v1_config.compute_unit_limit
+            };
             let mut cu_limit = Vec::with_capacity(5);
             cu_limit.push(2u8); // SetComputeUnitLimit
-            cu_limit.extend_from_slice(&p.v1_config.compute_unit_limit.to_le_bytes());
+            cu_limit.extend_from_slice(&effective_cu_limit.to_le_bytes());
             ixs.push(InstructionSpec {
                 label: "compute_budget_limit",
                 program_id: COMPUTE_BUDGET_PROGRAM_ID,
@@ -406,7 +430,7 @@ impl TxBuilder {
                 .v1_config
                 .priority_fee_lamports
                 .saturating_mul(1_000_000)
-                / (p.v1_config.compute_unit_limit.max(1) as u64);
+                / (effective_cu_limit.max(1) as u64);
             let mut cu_price = Vec::with_capacity(9);
             cu_price.push(3u8); // SetComputeUnitPrice (micro-lamports per CU)
             cu_price.extend_from_slice(&micro_lamports_per_cu.to_le_bytes());
@@ -602,23 +626,22 @@ impl TxBuilder {
                 Venue::RaydiumLaunchLab | Venue::RaydiumCpmm => self.programs.launchlab_program,
             };
             let is_non_sol_quote = trigger.quote_mint != WSOL_MINT;
-            let option_b_leg1 = if is_non_sol_quote && self.programs.generic_quote_program != [0u8; 32] {
+            let option_b_leg1 = if is_non_sol_quote
+                && trigger.venue == Venue::PumpSwap
+                && self.programs.generic_quote_program != [0u8; 32]
+            {
                 super::quote_pools::get_sol_quote_pool(&trigger.quote_mint)
             } else {
                 None
             };
+            let mut close_ephemeral_quote_ata: Option<(PubkeyBytes, PubkeyBytes)> = None;
             let (quote_ata, wsol_ata_for_2hop, should_unwrap_wsol) = if let Some(ref leg1_pool) = option_b_leg1 {
-                // Option B — Full 2-Hop Atomic Buy:
-                //   1. Wrap SOL -> WSOL
-                //   2. CreateIdempotent(quote_ata)
-                //   3. Leg 1: PumpSwap::buy_exact_quote_in(buy_size, 1) on cached SOL/Quote pool -> deposits Quote into quote_ata
-                //   4. Leg 2 (below): whal-generic-quote OP_PUMPSWAP_DYNAMIC_BUY (0x02) reads live quote_ata.amount -> buys Target!
+                // Option B — Full 2-Hop Atomic Buy using an EPHEMERAL seeded quote account
+                // so pre-existing USDC/BONK/xStock treasury balances in the canonical ATA are NEVER drained!
                 let w_ata = derive_associated_token_account(&p.hot_wallet, &WSOL_MINT, &SPL_TOKEN_PROGRAM_ID);
-                let q_ata = derive_associated_token_account(
-                    &p.hot_wallet,
-                    &trigger.quote_mint,
-                    &leg1_pool.quote_token_program,
-                );
+                let q_seed = format!("q{}", &seed[..seed.len().min(7)]);
+                let q_ata = derive_seeded_pubkey(&p.hot_wallet, &q_seed, &leg1_pool.quote_token_program);
+                close_ephemeral_quote_ata = Some((q_ata, leg1_pool.quote_token_program));
                 ixs.push(InstructionSpec {
                     label: "create_wsol_ata_idempotent",
                     program_id: ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -651,18 +674,35 @@ impl TxBuilder {
                     accounts: vec![AccountMetaSpec { pubkey: w_ata, is_signer: false, is_writable: true }],
                     data: vec![17u8],
                 });
+                // Create & initialize fresh ephemeral quote account (guaranteed 0 balance before Leg 1!)
+                let mut q_create_data = Vec::with_capacity(4 + 32 + 8 + q_seed.len() + 8 + 8 + 32);
+                q_create_data.extend_from_slice(&3u32.to_le_bytes()); // CreateAccountWithSeed
+                q_create_data.extend_from_slice(&p.hot_wallet);
+                q_create_data.extend_from_slice(&(q_seed.len() as u64).to_le_bytes());
+                q_create_data.extend_from_slice(q_seed.as_bytes());
+                q_create_data.extend_from_slice(&2_039_280u64.to_le_bytes());
+                q_create_data.extend_from_slice(&165u64.to_le_bytes());
+                q_create_data.extend_from_slice(&leg1_pool.quote_token_program);
                 ixs.push(InstructionSpec {
-                    label: "create_quote_ata_idempotent_2hop",
-                    program_id: ASSOCIATED_TOKEN_PROGRAM_ID,
+                    label: "create_ephemeral_quote_account_2hop",
+                    program_id: SYSTEM_PROGRAM_ID,
                     accounts: vec![
                         AccountMetaSpec { pubkey: p.hot_wallet, is_signer: true, is_writable: true },
                         AccountMetaSpec { pubkey: q_ata, is_signer: false, is_writable: true },
-                        AccountMetaSpec { pubkey: p.hot_wallet, is_signer: false, is_writable: false },
-                        AccountMetaSpec { pubkey: trigger.quote_mint, is_signer: false, is_writable: false },
-                        AccountMetaSpec { pubkey: SYSTEM_PROGRAM_ID, is_signer: false, is_writable: false },
-                        AccountMetaSpec { pubkey: leg1_pool.quote_token_program, is_signer: false, is_writable: false },
                     ],
-                    data: vec![1u8],
+                    data: q_create_data,
+                });
+                let mut q_init_data = Vec::with_capacity(33);
+                q_init_data.push(18u8); // InitializeAccount3
+                q_init_data.extend_from_slice(&p.hot_wallet);
+                ixs.push(InstructionSpec {
+                    label: "init_ephemeral_quote_account_2hop",
+                    program_id: leg1_pool.quote_token_program,
+                    accounts: vec![
+                        AccountMetaSpec { pubkey: q_ata, is_signer: false, is_writable: true },
+                        AccountMetaSpec { pubkey: trigger.quote_mint, is_signer: false, is_writable: false },
+                    ],
+                    data: q_init_data,
                 });
                 // Leg 1: PumpSwap buy_exact_quote_in(buy_size, 1) -> SOL to Quote
                 let mut leg1_data = Vec::with_capacity(24);
@@ -795,7 +835,20 @@ impl TxBuilder {
                     data: buy_data,
                 });
             }
-            // Unwrap any unused WSOL headroom + reclaim rent back to hot_wallet atomically (never close non-SOL quote ATAs!)
+            // Reclaim ephemeral quote account rent on Option B 2-hop (canonical non-SOL ATAs are never closed)
+            if let Some((ephem_q, q_prog)) = close_ephemeral_quote_ata {
+                ixs.push(InstructionSpec {
+                    label: "close_ephemeral_quote_account_2hop",
+                    program_id: q_prog,
+                    accounts: vec![
+                        AccountMetaSpec { pubkey: ephem_q, is_signer: false, is_writable: true },
+                        AccountMetaSpec { pubkey: p.hot_wallet, is_signer: false, is_writable: true },
+                        AccountMetaSpec { pubkey: p.hot_wallet, is_signer: true, is_writable: false },
+                    ],
+                    data: vec![9u8],
+                });
+            }
+            // Unwrap any unused WSOL headroom + reclaim rent back to hot_wallet atomically
             if let Some(ata) = wsol_ata_for_2hop.filter(|_| should_unwrap_wsol) {
                 ixs.push(InstructionSpec {
                     label: "close_wsol_ata_unwrap",

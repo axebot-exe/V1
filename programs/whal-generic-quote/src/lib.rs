@@ -56,6 +56,13 @@ pub const OP_GENERIC_QUOTE_BUY: u8 = 0x01;
 pub const OP_PUMPSWAP_DYNAMIC_BUY: u8 = 0x02;
 /// Option B Leg 2 Sell: reads live `bot_quote_ata` balance post-Target-sell and CPIs PumpSwap `sell` (Quote -> WSOL).
 pub const OP_PUMPSWAP_DYNAMIC_SELL_LEG2: u8 = 0x03;
+/// PumpSwap AMM (`pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA`)
+pub const PUMPSWAP_PROGRAM_ID: [u8; 32] = [
+    0x0c, 0x14, 0xde, 0xfc, 0x82, 0x5e, 0xc6, 0x76,
+    0x94, 0x25, 0x08, 0x18, 0xbb, 0x65, 0x40, 0x65,
+    0xf4, 0x29, 0x8d, 0x31, 0x56, 0xd5, 0x71, 0xb4,
+    0xd4, 0xf8, 0x09, 0x0c, 0x18, 0xe9, 0xa8, 0x63,
+];
 pub const HEADER_LEN: usize = 28;
 pub const PUMPSWAP_OP_LEN: usize = 17;
 pub const FLAG_CAP_QUOTE_IN: u8 = 1 << 0;
@@ -104,7 +111,13 @@ pub fn process_instruction(
             return Err(ProgramError::NotEnoughAccountKeys);
         }
         let pumpswap_program = &accounts[0];
+        if pumpswap_program.key() != &PUMPSWAP_PROGRAM_ID {
+            return Err(ProgramError::IncorrectProgramId);
+        }
         let bot_quote_ata = &accounts[1];
+        if !generic_quote::is_supported_token_program(unsafe { bot_quote_ata.owner() }) {
+            return Err(ProgramError::Custom(generic_quote::ERR_INVALID_TOKEN_PROGRAM));
+        }
         let cpi_accounts = &accounts[2..];
 
         let live_quote_balance = generic_quote::read_token_amount(bot_quote_ata)?;

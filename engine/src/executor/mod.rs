@@ -310,7 +310,12 @@ impl ExecutorService {
             .map(|v| v.tx.ephemeral_token_account)
             .unwrap_or([0u8; 32]);
         // Pre-register position BEFORE fan_out so LocalShred 0-block Dev-Dump protection is active during Slots +1/+2.
-        let is_token_2022 = trigger.dex_accounts.contains(&TOKEN_2022_PROGRAM_ID);
+        let is_token_2022 = match trigger.venue {
+            Venue::PumpSwap | Venue::RaydiumLaunchLab => {
+                trigger.dex_accounts.get(11) == Some(&TOKEN_2022_PROGRAM_ID)
+            }
+            _ => trigger.dex_accounts.get(8) == Some(&TOKEN_2022_PROGRAM_ID),
+        };
         let token_program = if is_token_2022 {
             TOKEN_2022_PROGRAM_ID
         } else {

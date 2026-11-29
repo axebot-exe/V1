@@ -557,6 +557,15 @@ impl SignalDetector {
         let mut out = Vec::new();
         let detected_at_us = now_us();
 
+        // 0a. Option B Passive Learning: cache verified PumpSwap SOL<->Quote pools from any decoded PumpSwap buy.
+        for ix in &tx.instructions {
+            if ix.program_id == PUMPSWAP_PROGRAM_ID && ix.accounts.len() >= 17 && ix.accounts.get(4) == Some(&WSOL_MINT) {
+                if let Some(&base_mint) = ix.accounts.get(3) {
+                    crate::executor::quote_pools::record_sol_quote_pool(base_mint, &ix.accounts);
+                }
+            }
+        }
+
         // 0. Mode C Passive Learning (0ns): record creator-fee sweeps (`SweepCreatorFee` / `CollectCreatorFee`)
         //    so any dev wallet that sweeps creator fees and later buys back triggers a Slot +0 backrun!
         for ix in &tx.instructions {
@@ -1127,10 +1136,12 @@ impl SignalDetector {
         if launch.is_mayhem {
             return false;
         }
-        let effective_min = filter.min_dev_buy_lamports;
-        let effective_max = filter.max_dev_buy_lamports;
-        if dev_buy < effective_min || dev_buy > effective_max {
-            return false;
+        if launch.quote_mint == WSOL_MINT {
+            let effective_min = filter.min_dev_buy_lamports;
+            let effective_max = filter.max_dev_buy_lamports;
+            if dev_buy < effective_min || dev_buy > effective_max {
+                return false;
+            }
         }
         if !filter.allowed_quote_mints.is_empty()
             && !filter.allowed_quote_mints.contains(&launch.quote_mint)

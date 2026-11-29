@@ -50,11 +50,14 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
         SPL_TOKEN_PROGRAM_ID
     };
 
+    static DIRECT_NATIVE_SELL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let direct_native = p.sell_router_program == [0u8; 32]
-        || std::env::var("WHAL_DIRECT_NATIVE_DEX")
-            .ok()
-            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-            .unwrap_or(false);
+        || *DIRECT_NATIVE_SELL.get_or_init(|| {
+            std::env::var("WHAL_DIRECT_NATIVE_DEX")
+                .ok()
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                .unwrap_or(false)
+        });
 
     if direct_native {
         // Pre-sell Lighthouse balance dedupe on partial sells (Fhbh1D dual-Lighthouse sandwich):
@@ -81,10 +84,13 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
         // Pump.fun 2026 sell account layout: swap creator_vault(8) & token_program(9),
         // and strip buy-only global/user volume accumulators [12..14] so fee_config & fee_program sit at [12..14].
         let mut native_accs = p.cpi_accounts.clone();
-        let generic_quote_prog = std::env::var("WHAL_GENERIC_QUOTE_PROGRAM_ID")
-            .ok()
-            .and_then(|s| crate::ingest::pubkey_from_bs58(s.trim()).ok())
-            .unwrap_or([0u8; 32]);
+        static GENERIC_QUOTE_PROG: std::sync::OnceLock<PubkeyBytes> = std::sync::OnceLock::new();
+        let generic_quote_prog = *GENERIC_QUOTE_PROG.get_or_init(|| {
+            std::env::var("WHAL_GENERIC_QUOTE_PROGRAM_ID")
+                .ok()
+                .and_then(|s| crate::ingest::pubkey_from_bs58(s.trim()).ok())
+                .unwrap_or([0u8; 32])
+        });
         let mut reverse_2hop: Option<(PubkeyBytes, PubkeyBytes, crate::executor::quote_pools::CachedQuotePool)> = None;
         let (sell_wsol_ata, unwrap_wsol_after_sell) = if p.venue == Venue::PumpSwap {
             let quote_mint = native_accs.get(4).map(|a| a.pubkey).unwrap_or(WSOL_MINT);
@@ -142,6 +148,9 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
             if native_accs.len() >= 16 {
                 native_accs.drain(12..14);
             }
+        } else if p.venue == Venue::PumpSwap && native_accs.len() >= 23 {
+            // PumpSwap sell omits buy-only global/user volume accumulators [19..21] so fee_config & fee_program sit at [19..20].
+            native_accs.drain(19..21);
         }
         ixs.push(InstructionSpec {
             label: "direct_native_dex_sell",
@@ -156,7 +165,7 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
             dyn_data.push(0x03); // OP_PUMPSWAP_DYNAMIC_SELL_LEG2
             dyn_data.extend_from_slice(&1u64.to_le_bytes()); // min_sol_out
             dyn_data.extend_from_slice(&0u64.to_le_bytes()); // 0 = sell 100% of live quote balance
-            let leg2_cpi = crate::executor::builder::build_venue_cpi_accounts(
+            let mut leg2_cpi = crate::executor::builder::build_venue_cpi_accounts(
                 Venue::PumpSwap,
                 &leg2_pool.dex_accounts,
                 p.hot_wallet,
@@ -164,6 +173,9 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
                 Some(w_ata),
                 leg2_pool.quote_token_program,
             );
+            if leg2_cpi.len() >= 23 {
+                leg2_cpi.drain(19..21);
+            }
             let mut dyn_accs = Vec::with_capacity(leg2_cpi.len() + 2);
             dyn_accs.push(AccountMetaSpec { pubkey: p.target_dex_program, is_signer: false, is_writable: false });
             dyn_accs.push(AccountMetaSpec { pubkey: q_ata, is_signer: false, is_writable: true });
