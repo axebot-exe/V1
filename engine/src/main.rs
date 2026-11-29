@@ -991,6 +991,7 @@ async fn main() {
         rpc_url.clone(),
         outbound_tx.clone(),
         ingest.shredstream.clone(),
+        ingest.detector.clone(),
         executor.clone(),
     ));
     executor.set_shadow_trader(shadow_trader.clone());

@@ -19,6 +19,7 @@ use tracing::{debug, info};
 
 use crate::executor::{ExecutorRuntimeConfig, ExecutorService, TOKEN_2022_PROGRAM_ID};
 use crate::exits::{ExitEngine, ManagedPosition};
+use crate::ingest::detector::SignalDetector;
 use crate::ingest::shredstream::ShredStreamIngestor;
 use crate::ingest::types::{PubkeyBytes, TriggerEvent, TriggerKind, Venue, WSOL_MINT};
 
@@ -46,6 +47,7 @@ pub struct ShadowTrader {
     http: reqwest::Client,
     outbound_tx: broadcast::Sender<Value>,
     shredstream: Arc<ShredStreamIngestor>,
+    detector: Arc<SignalDetector>,
     executor: Arc<ExecutorService>,
 }
 
@@ -104,6 +106,7 @@ impl ShadowTrader {
         rpc_url: String,
         outbound_tx: broadcast::Sender<Value>,
         shredstream: Arc<ShredStreamIngestor>,
+        detector: Arc<SignalDetector>,
         executor: Arc<ExecutorService>,
     ) -> Self {
         let http = reqwest::Client::builder()
@@ -119,6 +122,7 @@ impl ShadowTrader {
             http,
             outbound_tx,
             shredstream,
+            detector,
             executor,
         }
     }
@@ -511,6 +515,9 @@ impl ShadowTrader {
         let reason = if let Some(ref kid) = pos.kol_id {
             format!("Mirrored KOL sell ({kid}, 0-block)")
         } else {
+            if let Some(cr) = pos.creator {
+                self.detector.block_rugged_creator(cr);
+            }
             "Dev dump instant exit (0-block)".to_string()
         };
         self.spawn_sell(mint, 100, reason);

@@ -2,12 +2,12 @@
 //! 1. KOL Buy Detector (Pump.fun, PumpSwap, Raydium LaunchLab)
 //! 2. 0-Block Launch Detector (Pump.fun CreateV2 & Raydium LaunchLab Initialize)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
-use tracing::info;
+use tracing::{debug, info};
 
 use super::state::{BalanceCache, WatchlistCache};
 use super::types::{
@@ -388,6 +388,69 @@ fn parse_launch_ix(ix: &DecodedInstruction) -> Option<ParsedLaunch> {
     None
 }
 
+/// Track B pending SOL launch held for 1–10s while enforcing cabal-bundle rejection & organic velocity gates.
+#[derive(Debug, Clone)]
+struct PendingLaunch {
+    mint: PubkeyBytes,
+    pool_pda: PubkeyBytes,
+    creator: PubkeyBytes,
+    venue: Venue,
+    strategy_id: StrategyId,
+    quote_mint: PubkeyBytes,
+    name: String,
+    symbol: String,
+    uri: String,
+    dex_accounts: Vec<PubkeyBytes>,
+    create_slot: u64,
+    created_at_us: u64,
+    dev_buy_lamports: u64,
+    est_real_sol_lamports: u64,
+    same_slot_buyers: HashSet<PubkeyBytes>,
+    same_slot_spend_lamports: u64,
+    organic_buyers: HashSet<PubkeyBytes>,
+    organic_net_inflow_lamports: i64,
+}
+
+const TRACK_B_TTL_US: u64 = 10_000_000;                  // 10s velocity window
+const TRACK_B_MAX_SAME_SLOT_BUYERS: usize = 3;           // Gate 2: reject >=3 same-slot cabal buyers
+const TRACK_B_MAX_SAME_SLOT_SPEND: u64 = 5_500_000_000;  // Gate 2: reject >5.5 SOL (~18% supply) in create_slot
+const TRACK_B_MIN_ORGANIC_BUYERS: usize = 5;             // Gate 5: >=5 unique organic buyers
+const TRACK_B_MIN_ORGANIC_NET_SOL: i64 = 3_000_000_000;  // Gate 5: >=3.0 SOL net organic inflow
+const TRACK_B_MAX_REAL_SOL: u64 = 30_000_000_000;        // Gate 5: <=30 SOL real reserves (not late)
+const RUGGED_DB_DEFAULT_PATH: &str = "/opt/whal-bot/.rugged_db.json";
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct RuggedDbDisk {
+    creators: Vec<String>,
+    funders: Vec<String>,
+}
+
+fn rugged_db_path() -> String {
+    std::env::var("WHAL_RUGGED_DB_PATH").unwrap_or_else(|_| RUGGED_DB_DEFAULT_PATH.to_string())
+}
+
+fn is_valid_metadata_uri(uri: &str) -> bool {
+    let u = uri.trim();
+    u.starts_with("ipfs://")
+        || u.starts_with("https://ipfs.io/")
+        || u.starts_with("https://cf-ipfs.com/")
+        || u.starts_with("https://arweave.net/")
+        || u.starts_with("https://gateway.pinata.cloud/")
+        || u.starts_with("https://pump.mypinata.cloud/")
+        || u.starts_with("https://metadata.rapidlaunch.io/")
+        || u.starts_with("https://")
+}
+
+fn is_clean_symbol(symbol: &str) -> bool {
+    let s = symbol.trim();
+    if s.is_empty() || s.len() > 20 {
+        return false;
+    }
+    let has_alnum = s.chars().any(|c| c.is_ascii_alphanumeric());
+    let all_printable = s.chars().all(|c| !c.is_control());
+    has_alnum && all_printable
+}
+
 /// High-speed signal detector operating directly on decoded ShredStream transactions.
 pub struct SignalDetector {
     watchlist: WatchlistCache,
@@ -395,7 +458,16 @@ pub struct SignalDetector {
     launch_filter: RwLock<LaunchFilterConfig>,
     recent_symbols: Mutex<HashMap<String, u64>>,
     creator_launches: Mutex<HashMap<PubkeyBytes, Vec<u64>>>,
+    /// Persistent rugged creator pubkeys (loaded from disk on boot, updated on live & shadow dev-dumps).
     rugged_creators: dashmap::DashSet<PubkeyBytes>,
+    /// Persistent 1-hop parent funders of rugged creators (auto-blocks fresh burner deployers!).
+    rugged_funders: dashmap::DashSet<PubkeyBytes>,
+    /// Passive 1-hop funder map (`recipient -> funder`) learned from SystemProgram::Transfer in shreds.
+    recent_funders: dashmap::DashMap<PubkeyBytes, PubkeyBytes>,
+    /// Track A2: high-reputation allowlisted creators allowed to fire at true Slot +0.
+    allowlisted_creators: dashmap::DashSet<PubkeyBytes>,
+    /// Track B: non-allowlisted SOL CreateV2 launches awaiting cabal-bundle & organic velocity confirmation.
+    pending_launches: dashmap::DashMap<PubkeyBytes, PendingLaunch>,
     /// Mode C: `(creator_wallet, mint) -> first_seen_slot` learned from all Pump.fun launches in LocalShred.
     creator_mints: dashmap::DashMap<(PubkeyBytes, PubkeyBytes), u64>,
     /// Mode C: O(1) signer set for zero-alloc ShredStream pre-filter (creators + fee-sweeping dev wallets).
@@ -413,18 +485,63 @@ impl SignalDetector {
         launch_filter: LaunchFilterConfig,
     ) -> Self {
         let cb_en = launch_filter.creator_buyback_enabled;
+        let rugged_creators = dashmap::DashSet::new();
+        let rugged_funders = dashmap::DashSet::new();
+        let allowlisted_creators = dashmap::DashSet::new();
+
+        // Load persistent rugged creators & 1-hop funders from disk.
+        let db_path = rugged_db_path();
+        if let Ok(raw) = std::fs::read_to_string(&db_path) {
+            if let Ok(disk) = serde_json::from_str::<RuggedDbDisk>(&raw) {
+                for s in disk.creators {
+                    if let Ok(pk) = super::types::pubkey_from_bs58(&s) {
+                        rugged_creators.insert(pk);
+                    }
+                }
+                for s in disk.funders {
+                    if let Ok(pk) = super::types::pubkey_from_bs58(&s) {
+                        rugged_funders.insert(pk);
+                    }
+                }
+                info!(
+                    creators = rugged_creators.len(),
+                    funders = rugged_funders.len(),
+                    path = %db_path,
+                    "Loaded persistent rugged creator/funder DB"
+                );
+            }
+        }
+
+        // Load optional Track A2 allowlisted creators from env (`WHAL_ALLOWLISTED_CREATORS=pk1,pk2,...`).
+        if let Ok(raw) = std::env::var("WHAL_ALLOWLISTED_CREATORS") {
+            for s in raw.split(',').map(|x| x.trim()).filter(|x| !x.is_empty()) {
+                if let Ok(pk) = super::types::pubkey_from_bs58(s) {
+                    allowlisted_creators.insert(pk);
+                }
+            }
+        }
+
         Self {
             watchlist,
             balances,
             launch_filter: RwLock::new(launch_filter),
             recent_symbols: Mutex::new(HashMap::new()),
             creator_launches: Mutex::new(HashMap::new()),
-            rugged_creators: dashmap::DashSet::new(),
+            rugged_creators,
+            rugged_funders,
+            recent_funders: dashmap::DashMap::new(),
+            allowlisted_creators,
+            pending_launches: dashmap::DashMap::new(),
             creator_mints: dashmap::DashMap::new(),
             known_creators: dashmap::DashSet::new(),
             fee_sweeper_mints: dashmap::DashSet::new(),
             creator_buyback_flag: std::sync::atomic::AtomicBool::new(cb_en),
         }
+    }
+
+    #[inline]
+    pub fn is_pending_launch_mint(&self, mint: &PubkeyBytes) -> bool {
+        !self.pending_launches.is_empty() && self.pending_launches.contains_key(mint)
     }
 
     #[inline]
@@ -531,12 +648,231 @@ impl SignalDetector {
         false
     }
 
-    /// Permanently blocks a creator pubkey in RAM after a 0-block dev-dump or fail-fast rug.
+    /// Persistently blocks a creator pubkey AND its 1-hop parent funder (if known) after a dev-dump/rug.
     pub fn block_rugged_creator(&self, creator: PubkeyBytes) {
         if self.rugged_creators.len() > 10_000 {
-            self.rugged_creators.clear();
+            let evict: Vec<PubkeyBytes> = self.rugged_creators.iter().take(1_000).map(|k| *k).collect();
+            for k in evict {
+                self.rugged_creators.remove(&k);
+            }
         }
-        self.rugged_creators.insert(creator);
+        let inserted_creator = self.rugged_creators.insert(creator);
+        let mut inserted_funder = false;
+        if let Some(funder_ref) = self.recent_funders.get(&creator) {
+            let funder = *funder_ref;
+            if funder != creator && funder != [0u8; 32] {
+                if self.rugged_funders.len() > 10_000 {
+                    let evict: Vec<PubkeyBytes> = self.rugged_funders.iter().take(1_000).map(|k| *k).collect();
+                    for k in evict {
+                        self.rugged_funders.remove(&k);
+                    }
+                }
+                inserted_funder = self.rugged_funders.insert(funder);
+            }
+        }
+        if inserted_creator || inserted_funder {
+            let creators: Vec<String> = self
+                .rugged_creators
+                .iter()
+                .map(|k| super::types::pubkey_to_bs58(&k))
+                .collect();
+            let funders: Vec<String> = self
+                .rugged_funders
+                .iter()
+                .map(|k| super::types::pubkey_to_bs58(&k))
+                .collect();
+            let path = rugged_db_path();
+            std::thread::spawn(move || {
+                let disk = RuggedDbDisk { creators, funders };
+                if let Ok(json) = serde_json::to_string(&disk) {
+                    let tmp = format!("{path}.tmp");
+                    if std::fs::write(&tmp, json).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                }
+            });
+        }
+    }
+
+    fn record_funder_if_transfer(&self, tx: &DecodedTx) {
+        for ix in &tx.instructions {
+            // SystemProgram::Transfer = opcode 2u32 LE + lamports u64 LE (12 bytes), accounts = [from, to]
+            if ix.program_id == [0u8; 32] && ix.data.len() == 12 && ix.accounts.len() >= 2 {
+                let op = u32::from_le_bytes(ix.data[0..4].try_into().unwrap_or([0; 4]));
+                if op == 2 {
+                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap_or([0; 8]));
+                    if lamports >= 100_000_000 {
+                        let from = ix.accounts[0];
+                        let to = ix.accounts[1];
+                        if from != to && from != [0u8; 32] && to != [0u8; 32] {
+                            if self.recent_funders.len() > 20_000 {
+                                let evict: Vec<PubkeyBytes> = self
+                                    .recent_funders
+                                    .iter()
+                                    .take(2_000)
+                                    .map(|e| *e.key())
+                                    .collect();
+                                for k in evict {
+                                    self.recent_funders.remove(&k);
+                                }
+                            }
+                            self.recent_funders.entry(to).or_insert(from);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates incoming Pump.fun buys/sells against Track B `pending_launches`:
+    /// - Rejects cabal bundles (>=3 same-slot buyers or >5.5 SOL in create_slot/+1)
+    /// - Rejects & blocks creator if dev sells while pending
+    /// - Fires `TriggerEvent` once organic demand reaches >=5 unique buyers & >=3.0 SOL net inflow (<=30 SOL curve)
+    fn evaluate_pending_launches(
+        &self,
+        tx: &DecodedTx,
+        detected_at_us: u64,
+        filter: &LaunchFilterConfig,
+        out: &mut Vec<TriggerEvent>,
+    ) {
+        if self.pending_launches.is_empty() {
+            return;
+        }
+        const DISC_SELL: [u8; 8] = [0x33, 0xe6, 0x85, 0xa4, 0x01, 0x7f, 0x83, 0xad];
+        const DISC_SELL_V2: [u8; 8] = [0x5d, 0xf6, 0x82, 0x3c, 0xe7, 0xe9, 0x40, 0xb2];
+        const DISC_SELL_V3: [u8; 8] = [0x1c, 0x92, 0xde, 0x77, 0x26, 0xc4, 0x69, 0xd5];
+
+        let Some(&signer) = tx.signers.first() else {
+            return;
+        };
+
+        let mut to_remove: Vec<PubkeyBytes> = Vec::new();
+        let mut to_block_creator: Vec<PubkeyBytes> = Vec::new();
+
+        for ix in &tx.instructions {
+            // Check Pump.fun direct buys touching a pending launch mint
+            if let Some(buy) = parse_buy_ix(ix) {
+                if buy.venue == Venue::PumpFun && self.pending_launches.contains_key(&buy.mint) {
+                    let mut fire_launch: Option<PendingLaunch> = None;
+                    if let Some(mut entry) = self.pending_launches.get_mut(&buy.mint) {
+                        if detected_at_us.saturating_sub(entry.created_at_us) > TRACK_B_TTL_US {
+                            to_remove.push(buy.mint);
+                        } else if signer != entry.creator {
+                            let spend = buy.estimated_spend.min(10_000_000_000);
+                            entry.est_real_sol_lamports = entry.est_real_sol_lamports.saturating_add(spend);
+                            if tx.slot <= entry.create_slot.saturating_add(1) {
+                                // Gate 2: Same-slot / +1 cabal bundle tracking
+                                entry.same_slot_buyers.insert(signer);
+                                entry.same_slot_spend_lamports =
+                                    entry.same_slot_spend_lamports.saturating_add(spend);
+                                if entry.same_slot_buyers.len() >= TRACK_B_MAX_SAME_SLOT_BUYERS
+                                    || entry.same_slot_spend_lamports > TRACK_B_MAX_SAME_SLOT_SPEND
+                                {
+                                    debug!(
+                                        symbol = %entry.symbol,
+                                        same_slot_buyers = entry.same_slot_buyers.len(),
+                                        same_slot_spend = entry.same_slot_spend_lamports,
+                                        "Track B Gate 2 REJECTED cabal bundle launch"
+                                    );
+                                    to_remove.push(buy.mint);
+                                }
+                            } else if !entry.same_slot_buyers.contains(&signer) {
+                                // Gate 5: Post-bundle organic buyer velocity
+                                entry.organic_buyers.insert(signer);
+                                entry.organic_net_inflow_lamports = entry
+                                    .organic_net_inflow_lamports
+                                    .saturating_add(spend as i64);
+                                if entry.organic_buyers.len() >= TRACK_B_MIN_ORGANIC_BUYERS
+                                    && entry.organic_net_inflow_lamports >= TRACK_B_MIN_ORGANIC_NET_SOL
+                                    && entry.est_real_sol_lamports <= TRACK_B_MAX_REAL_SOL
+                                {
+                                    fire_launch = Some(entry.clone());
+                                    to_remove.push(buy.mint);
+                                } else if entry.est_real_sol_lamports > TRACK_B_MAX_REAL_SOL {
+                                    to_remove.push(buy.mint);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(p) = fire_launch {
+                        info!(
+                            slot = tx.slot,
+                            create_slot = p.create_slot,
+                            symbol = %p.symbol,
+                            organic_buyers = p.organic_buyers.len(),
+                            organic_net_sol = format!("{:.2}", p.organic_net_inflow_lamports as f64 / 1e9),
+                            est_real_sol = format!("{:.2}", p.est_real_sol_lamports as f64 / 1e9),
+                            "Track B VELOCITY GATE PASSED -> firing filtered Pump.fun launch buy!"
+                        );
+                        let opportunity_key = compute_opportunity_key(&p.mint, tx.slot, p.strategy_id);
+                        out.push(TriggerEvent {
+                            opportunity_key,
+                            strategy_id: p.strategy_id,
+                            trigger_slot: tx.slot,
+                            detected_at_us,
+                            venue: p.venue,
+                            mint: p.mint,
+                            quote_mint: p.quote_mint,
+                            pool_pda: p.pool_pda,
+                            dex_accounts: p.dex_accounts,
+                            kind: TriggerKind::ZeroBlockLaunch {
+                                creator: p.creator,
+                                dev_buy_lamports: filter.default_buy_lamports,
+                                initial_dev_buy_lamports: p.dev_buy_lamports,
+                                name: p.name,
+                                symbol: p.symbol,
+                                uri: p.uri,
+                            },
+                        });
+                    }
+                    continue;
+                }
+            }
+
+            // Check Pump.fun sells touching a pending launch mint (dev dump = immediate reject & block!)
+            if ix.program_id == PUMPFUN_PROGRAM_ID
+                && ix.data.len() >= 8
+                && matches!(
+                    &ix.data[0..8],
+                    d if d == DISC_SELL || d == DISC_SELL_V2 || d == DISC_SELL_V3
+                )
+            {
+                if let Some(&mint) = ix.accounts.get(2) {
+                    if let Some(mut entry) = self.pending_launches.get_mut(&mint) {
+                        if signer == entry.creator {
+                            debug!(
+                                symbol = %entry.symbol,
+                                "Track B REJECTED: creator dumped during velocity window -> blocking creator + 1-hop funder"
+                            );
+                            to_block_creator.push(entry.creator);
+                            to_remove.push(mint);
+                        } else {
+                            // Non-dev sell: deduct min_sol_output (or conservative 0.25 SOL) from net organic inflow
+                            let min_sol_out = ix
+                                .data
+                                .get(16..24)
+                                .and_then(|s| s.try_into().ok())
+                                .map(u64::from_le_bytes)
+                                .unwrap_or(250_000_000)
+                                .max(250_000_000)
+                                .min(5_000_000_000);
+                            entry.organic_net_inflow_lamports = entry
+                                .organic_net_inflow_lamports
+                                .saturating_sub(min_sol_out as i64);
+                            entry.est_real_sol_lamports =
+                                entry.est_real_sol_lamports.saturating_sub(min_sol_out);
+                        }
+                    }
+                }
+            }
+        }
+
+        for m in to_remove {
+            self.pending_launches.remove(&m);
+        }
+        for c in to_block_creator {
+            self.block_rugged_creator(c);
+        }
     }
 
     #[inline]
@@ -556,6 +892,9 @@ impl SignalDetector {
     pub fn inspect_tx(&self, tx: &DecodedTx) -> Vec<TriggerEvent> {
         let mut out = Vec::new();
         let detected_at_us = now_us();
+
+        // 0.0 Passive 1-hop funder tracking (SystemProgram::Transfer >= 0.1 SOL) for burner-deployer rug blocking.
+        self.record_funder_if_transfer(tx);
 
         // 0a. Option B Passive Learning: cache verified PumpSwap SOL<->Quote pools from any decoded PumpSwap buy.
         for ix in &tx.instructions {
@@ -1039,6 +1378,8 @@ impl SignalDetector {
         }
         let filter = filter_snapshot;
         if filter.enabled {
+            // 2a. Track B Velocity Gate: evaluate incoming buys/sells on pending SOL CreateV2 launches.
+            self.evaluate_pending_launches(tx, detected_at_us, &filter, &mut out);
             // Check if a bundled dev buy accompanies the launch instruction in the same tx.
             let bundled_buys: Vec<ParsedBuy> = tx
                 .instructions
@@ -1053,39 +1394,40 @@ impl SignalDetector {
 
             for ix in &tx.instructions {
                 if let Some(launch) = parse_launch_ix(ix) {
+                    // Gate 3: Persistent rugged creator OR 1-hop rugged parent funder check
                     if self.rugged_creators.contains(&launch.creator) {
                         continue;
                     }
-                    if !self.matches_launch_filter(&launch, bundled_dev_buy, &filter) {
-                        continue;
+                    if let Some(funder) = self.recent_funders.get(&launch.creator) {
+                        if self.rugged_funders.contains(&*funder) {
+                            debug!(
+                                symbol = %launch.symbol,
+                                "Track B Gate 3 REJECTED: burner deployer funded by known rugged parent wallet"
+                            );
+                            continue;
+                        }
                     }
-                    if self.is_serial_deployer(launch.creator, detected_at_us) {
-                        continue;
+                    let is_allowlisted = self.allowlisted_creators.contains(&launch.creator)
+                        || self.watchlist.contains_enabled(&launch.creator);
+                    if !is_allowlisted {
+                        if !self.matches_launch_filter(&launch, bundled_dev_buy, &filter) {
+                            continue;
+                        }
+                        if self.is_serial_deployer(launch.creator, detected_at_us) {
+                            continue;
+                        }
+                        if self.is_duplicate_symbol_clone(&launch.symbol, detected_at_us) {
+                            continue;
+                        }
                     }
-                    if self.is_duplicate_symbol_clone(&launch.symbol, detected_at_us) {
-                        continue;
-                    }
-                    let opportunity_key =
-                        compute_opportunity_key(&launch.mint, tx.slot, launch.strategy_id);
                     // For Pump.fun, build all 18 mainnet Buy accounts locally in 0.1ms (works even on v0 ALT shreds!).
                     let dex_accounts = if launch.venue == Venue::PumpFun {
-                        // Pump.fun 2026 Fee-Sharing launches call PUMP_FEE_PROG (pfeeUxB6...) in the same tx,
-                        // which updates bonding_curve.creator to PDA(["sharing-config", mint], PUMP_FEE_PROG).
                         let is_fee_sharing = tx.instructions.iter().any(|i| i.program_id == PUMP_FEE_PROG);
                         let effective_creator = if is_fee_sharing {
                             find_pda(&[b"sharing-config", &launch.mint], &PUMP_FEE_PROG)
                         } else {
                             launch.creator
                         };
-                        info!(
-                            slot = tx.slot,
-                            symbol = %launch.symbol,
-                            dev_buy_lamports = bundled_dev_buy,
-                            is_token_2022 = launch.is_token_2022,
-                            is_mayhem = launch.is_mayhem,
-                            is_fee_sharing,
-                            "LocalShred 0-block Pump.fun launch detected -> firing 18-acc local buy"
-                        );
                         build_local_pumpfun_buy_accounts(
                             launch.mint,
                             launch.pool_pda,
@@ -1099,25 +1441,70 @@ impl SignalDetector {
                     } else {
                         launch.ix_accounts
                     };
-                    out.push(TriggerEvent {
-                        opportunity_key,
-                        strategy_id: launch.strategy_id,
-                        trigger_slot: tx.slot,
-                        detected_at_us,
-                        venue: launch.venue,
-                        mint: launch.mint,
-                        quote_mint: launch.quote_mint,
-                        pool_pda: launch.pool_pda,
-                        dex_accounts,
-                        kind: TriggerKind::ZeroBlockLaunch {
-                            creator: launch.creator,
-                            dev_buy_lamports: filter.default_buy_lamports,
-                            initial_dev_buy_lamports: bundled_dev_buy,
-                            name: launch.name,
-                            symbol: launch.symbol,
-                            uri: launch.uri,
-                        },
-                    });
+
+                    // Track A2 (Allowlisted Creator) or Non-SOL Quote Launch -> True Slot +0 immediate snipe!
+                    if is_allowlisted || launch.quote_mint != WSOL_MINT {
+                        let opportunity_key =
+                            compute_opportunity_key(&launch.mint, tx.slot, launch.strategy_id);
+                        info!(
+                            slot = tx.slot,
+                            symbol = %launch.symbol,
+                            dev_buy_lamports = bundled_dev_buy,
+                            allowlisted = is_allowlisted,
+                            "Track A2/Non-SOL 0-block launch detected -> firing Slot +0 buy"
+                        );
+                        out.push(TriggerEvent {
+                            opportunity_key,
+                            strategy_id: launch.strategy_id,
+                            trigger_slot: tx.slot,
+                            detected_at_us,
+                            venue: launch.venue,
+                            mint: launch.mint,
+                            quote_mint: launch.quote_mint,
+                            pool_pda: launch.pool_pda,
+                            dex_accounts,
+                            kind: TriggerKind::ZeroBlockLaunch {
+                                creator: launch.creator,
+                                dev_buy_lamports: filter.default_buy_lamports,
+                                initial_dev_buy_lamports: bundled_dev_buy,
+                                name: launch.name,
+                                symbol: launch.symbol,
+                                uri: launch.uri,
+                            },
+                        });
+                    } else {
+                        // Track B (Standard SOL CreateV2): hold in PendingLaunchMap (TTL 10s) for cabal & velocity gates!
+                        if self.pending_launches.len() >= 128 {
+                            self.pending_launches.retain(|_, p| {
+                                detected_at_us.saturating_sub(p.created_at_us) <= TRACK_B_TTL_US
+                            });
+                        }
+                        if self.pending_launches.len() < 128 {
+                            self.pending_launches.insert(
+                                launch.mint,
+                                PendingLaunch {
+                                    mint: launch.mint,
+                                    pool_pda: launch.pool_pda,
+                                    creator: launch.creator,
+                                    venue: launch.venue,
+                                    strategy_id: launch.strategy_id,
+                                    quote_mint: launch.quote_mint,
+                                    name: launch.name,
+                                    symbol: launch.symbol,
+                                    uri: launch.uri,
+                                    dex_accounts,
+                                    create_slot: tx.slot,
+                                    created_at_us: detected_at_us,
+                                    dev_buy_lamports: bundled_dev_buy,
+                                    est_real_sol_lamports: bundled_dev_buy,
+                                    same_slot_buyers: HashSet::new(),
+                                    same_slot_spend_lamports: bundled_dev_buy,
+                                    organic_buyers: HashSet::new(),
+                                    organic_net_inflow_lamports: 0,
+                                },
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1142,14 +1529,21 @@ impl SignalDetector {
             if dev_buy < effective_min || dev_buy > effective_max {
                 return false;
             }
+            // Gate 1: Reject automated 0.98–1.03 SOL farm-bot template band
+            if (980_000_000..=1_030_000_000).contains(&dev_buy) {
+                return false;
+            }
         }
         if !filter.allowed_quote_mints.is_empty()
             && !filter.allowed_quote_mints.contains(&launch.quote_mint)
         {
             return false;
         }
+        // Gate 4: Zero-I/O metadata & symbol hygiene
         if filter.require_metadata_uri
-            && (launch.uri.trim().is_empty() || launch.name.trim().is_empty() || launch.symbol.trim().is_empty())
+            && (!is_valid_metadata_uri(&launch.uri)
+                || launch.name.trim().is_empty()
+                || !is_clean_symbol(&launch.symbol))
         {
             return false;
         }

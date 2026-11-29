@@ -506,6 +506,11 @@ impl ShredStreamIngestor {
                 .read()
                 .ok()
                 .and_then(|g| g.as_ref().map(|(e, _)| e.clone()));
+            let shadow_exits_opt = self
+                .shadow_dev_dump_watcher
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(e, _)| e.clone()));
             let (txs, total_in_batch) = decode_bincode_entries_filtered(
                 batch.slot,
                 now_us,
@@ -524,10 +529,19 @@ impl ShredStreamIngestor {
                     {
                         return true;
                     }
-                    // 3. Open position creator / mirrored KOL sell (0-block dev-dump protection)
+                    // 2b. Track B pending launch mints (catches router buys/sells during 1–10s velocity window)
+                    if self.detector.is_pending_launch_mint(key) {
+                        return true;
+                    }
+                    // 3. Open position creator / mirrored KOL sell (0-block dev-dump protection, Live + Shadow)
                     if is_signer {
                         if let Some(ref exits) = exits_opt {
                             if exits.has_open_positions() && !exits.find_by_creator(key).is_empty() {
+                                return true;
+                            }
+                        }
+                        if let Some(ref sexits) = shadow_exits_opt {
+                            if sexits.has_open_positions() && !sexits.find_by_creator(key).is_empty() {
                                 return true;
                             }
                         }

@@ -99,10 +99,17 @@ impl Default for LaunchFilterConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            min_dev_buy_lamports: 500_000_000,      // 0.50 SOL safe floor (prevents 0.06 SOL micro-rug spam)
-            max_dev_buy_lamports: 5_000_000_000,    // 5.0 SOL (1:1 with Paper Mode)
+            min_dev_buy_lamports: 500_000_000,      // 0.50 SOL safe floor (prevents micro-rug spam)
+            max_dev_buy_lamports: 2_500_000_000,    // 2.50 SOL cap (rejects heavy dev-bundled traps)
             allowed_quote_mints: Vec::new(),
-            blocked_keywords: Vec::new(),
+            blocked_keywords: vec![
+                "test".into(),
+                "rug".into(),
+                "scam".into(),
+                "airdrop".into(),
+                "claim".into(),
+                "presale".into(),
+            ],
             require_metadata_uri: true,
             default_buy_lamports: 50_000_000,       // 0.05 SOL safe default until config.apply syncs
             creator_buyback_enabled: true,
