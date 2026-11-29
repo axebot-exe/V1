@@ -443,8 +443,8 @@ impl ShredStreamIngestor {
                 now_us,
                 &batch.entries,
                 |key, is_signer| {
-                    // 1. Enabled KOL signer (O(1) DashMap lookup, zero allocation)
-                    if is_signer && watchlist.contains_enabled(key) {
+                    // 1. Enabled KOL signer OR Mode C known creator/fee-sweeper (O(1) DashMap/DashSet, zero allocation)
+                    if is_signer && (watchlist.contains_enabled(key) || self.detector.is_known_creator(key)) {
                         return true;
                     }
                     // 2. Pump.fun or LaunchLab program in static keys (catches 100% of CreateV2 / Initialize launches)

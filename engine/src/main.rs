@@ -364,11 +364,15 @@ fn apply_bridge_launch_filter(cmd: &Value, detector: &SignalDetector) {
     if let Some(en) = cfg.pointer("/strategy/modes/pumpfun_create_snipe").and_then(|v| v.as_bool()) {
         filter.enabled = en;
     }
+    if let Some(cb) = cfg.pointer("/strategy/modes/creator_buyback").and_then(|v| v.as_bool()) {
+        filter.creator_buyback_enabled = cb;
+    }
     if let Some(sol) = cfg.pointer("/strategy/default_buy_sol").and_then(|v| v.as_f64()) {
         filter.default_buy_lamports = (sol.clamp(0.01, 50.0) * 1_000_000_000.0) as u64;
     }
     info!(
         enabled = filter.enabled,
+        creator_buyback = filter.creator_buyback_enabled,
         default_buy_lamports = filter.default_buy_lamports,
         "Hot-reloaded LaunchFilterConfig for LocalShred from bridge"
     );

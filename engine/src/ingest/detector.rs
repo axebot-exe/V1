@@ -56,6 +56,11 @@ pub const DISC_PUMPSWAP_BUY: [u8; 8] = [0x66, 0x06, 0x3d, 0x12, 0x01, 0xda, 0xeb
 pub const DISC_PUMPSWAP_BUY_EXACT_QUOTE_IN: [u8; 8] = [0xc6, 0x2e, 0x15, 0x52, 0xb4, 0xd9, 0xe8, 0x70];
 pub const DISC_LAUNCHLAB_BUY_EXACT_IN: [u8; 8] = [0xfa, 0xea, 0x0d, 0x7b, 0xd5, 0x9c, 0x13, 0xec];
 pub const DISC_LAUNCHLAB_INITIALIZE: [u8; 8] = [0xaf, 0xaf, 0x6d, 0x1f, 0x0d, 0x98, 0x9b, 0xed];
+// Verified Anchor sha256("global:<name>")[0..8] discriminators for Mode C Creator/Fee-Sweeper Buyback tracking:
+pub const DISC_COLLECT_CREATOR_FEE: [u8; 8] = [0x14, 0x16, 0x56, 0x7b, 0xc6, 0x1c, 0xdb, 0x84];
+pub const DISC_COLLECT_COIN_CREATOR_FEE: [u8; 8] = [0xa0, 0x39, 0x59, 0x2a, 0xb5, 0x8b, 0x2b, 0x42];
+pub const DISC_DISTRIBUTE_CREATOR_FEES: [u8; 8] = [0xa5, 0x72, 0x67, 0x00, 0x79, 0xce, 0xf7, 0x51];
+pub const DISC_CLAIM_CREATOR_FEE: [u8; 8] = [0x1a, 0x61, 0x8a, 0xcb, 0x84, 0xab, 0x8d, 0xfc];
 
 // Verified 2026 mainnet Pump.fun static accounts for 0.1ms zero-RPC 18-account LocalShred Buy builder.
 const PUMPSWAP_GLOBAL_CONFIG: PubkeyBytes = [0x89, 0x0b, 0xa6, 0x44, 0xfe, 0x1f, 0x55, 0xaa, 0x19, 0xf1, 0x1c, 0xd2, 0xd2, 0xec, 0x14, 0xd3, 0x23, 0x3b, 0x6e, 0x0a, 0x4b, 0xea, 0xee, 0xf7, 0x2b, 0x69, 0x85, 0x8e, 0x21, 0xe1, 0x70, 0xd6];
@@ -387,6 +392,12 @@ pub struct SignalDetector {
     recent_symbols: Mutex<HashMap<String, u64>>,
     creator_launches: Mutex<HashMap<PubkeyBytes, Vec<u64>>>,
     rugged_creators: dashmap::DashSet<PubkeyBytes>,
+    /// Mode C: `(creator_wallet, mint) -> first_seen_slot` learned from all Pump.fun launches in LocalShred.
+    creator_mints: dashmap::DashMap<(PubkeyBytes, PubkeyBytes), u64>,
+    /// Mode C: O(1) signer set for zero-alloc ShredStream pre-filter (creators + fee-sweeping dev wallets).
+    known_creators: dashmap::DashSet<PubkeyBytes>,
+    /// Mode C: dev wallets observed calling `collect_creator_fee` / `distribute_creator_fees` / `claim_creator_fee`.
+    fee_sweepers: dashmap::DashSet<PubkeyBytes>,
 }
 
 impl SignalDetector {
@@ -402,7 +413,48 @@ impl SignalDetector {
             recent_symbols: Mutex::new(HashMap::new()),
             creator_launches: Mutex::new(HashMap::new()),
             rugged_creators: dashmap::DashSet::new(),
+            creator_mints: dashmap::DashMap::new(),
+            known_creators: dashmap::DashSet::new(),
+            fee_sweepers: dashmap::DashSet::new(),
         }
+    }
+
+    #[inline]
+    pub fn is_known_creator(&self, signer: &PubkeyBytes) -> bool {
+        self.known_creators.contains(signer)
+    }
+
+    fn record_creator_mint(&self, creator: PubkeyBytes, mint: PubkeyBytes, slot: u64) {
+        if self.creator_mints.len() > 20_000 {
+            let evict: Vec<(PubkeyBytes, PubkeyBytes)> = self
+                .creator_mints
+                .iter()
+                .take(2_000)
+                .map(|e| *e.key())
+                .collect();
+            for k in evict {
+                self.creator_mints.remove(&k);
+            }
+        }
+        if self.known_creators.len() > 20_000 {
+            let evict: Vec<PubkeyBytes> = self.known_creators.iter().take(2_000).map(|k| *k).collect();
+            for k in evict {
+                self.known_creators.remove(&k);
+            }
+        }
+        self.creator_mints.entry((creator, mint)).or_insert(slot);
+        self.known_creators.insert(creator);
+    }
+
+    fn record_fee_sweeper(&self, sweeper: PubkeyBytes) {
+        if self.fee_sweepers.len() > 10_000 {
+            let evict: Vec<PubkeyBytes> = self.fee_sweepers.iter().take(1_000).map(|k| *k).collect();
+            for k in evict {
+                self.fee_sweepers.remove(&k);
+            }
+        }
+        self.fee_sweepers.insert(sweeper);
+        self.known_creators.insert(sweeper);
     }
 
     fn is_serial_deployer(&self, creator: PubkeyBytes, now_us: u64) -> bool {
@@ -472,9 +524,66 @@ impl SignalDetector {
         let mut out = Vec::new();
         let detected_at_us = now_us();
 
-        // 1. KOL Buy Detector: check if any tx signer is on the active KOL watchlist.
+        // 0. Mode C Passive Learning (0ns): record creator-fee sweeps (`SweepCreatorFee` / `CollectCreatorFee`)
+        //    so any dev wallet that sweeps creator fees and later buys back triggers a Slot +0 backrun!
+        for ix in &tx.instructions {
+            if (ix.program_id == PUMPFUN_PROGRAM_ID || ix.program_id == PUMPSWAP_PROGRAM_ID)
+                && ix.data.len() >= 8
+                && matches!(
+                    &ix.data[0..8],
+                    d if d == DISC_COLLECT_CREATOR_FEE
+                        || d == DISC_COLLECT_COIN_CREATOR_FEE
+                        || d == DISC_DISTRIBUTE_CREATOR_FEES
+                        || d == DISC_CLAIM_CREATOR_FEE
+                )
+            {
+                if let Some(&signer) = tx.signers.first() {
+                    self.record_fee_sweeper(signer);
+                }
+            }
+        }
+
+        let filter_snapshot = self
+            .launch_filter
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        // 1. KOL Buy Detector + Mode C (Creator / Fee-Sweeper Buyback Detector):
         let matched_kol = tx.signers.iter().find_map(|s| self.watchlist.match_signer(s));
-        if let Some(kol) = matched_kol {
+        let is_launch_tx = tx.instructions.iter().any(|ix| parse_launch_ix(ix).is_some());
+        let (effective_kol, is_creator_buyback_mode) = if let Some(k) = matched_kol {
+            (Some(k), false)
+        } else if filter_snapshot.creator_buyback_enabled && !is_launch_tx {
+            let dev_signer = tx
+                .signers
+                .iter()
+                .find(|s| self.known_creators.contains(*s) && !self.rugged_creators.contains(*s))
+                .copied();
+            if let Some(dev_pk) = dev_signer {
+                (
+                    Some(super::types::KolRule {
+                        id: "creator_buyback".to_string(),
+                        label: "Dev Buyback".to_string(),
+                        pubkey: dev_pk,
+                        quote_token_account: None,
+                        is_spl_quote: false,
+                        margin_lamports: 500_000_000, // 0.5 SOL min buyback
+                        buy_size_lamports: filter_snapshot.default_buy_lamports,
+                        max_curve_reserve_lamports: 65_000_000_000,
+                        enabled: true,
+                    }),
+                    true,
+                )
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+
+        if let Some(kol) = effective_kol {
+            let out_start_idx = out.len();
             let mut found_direct = false;
             for ix in &tx.instructions {
                 if let Some(buy) = parse_buy_ix(ix) {
@@ -813,7 +922,7 @@ impl SignalDetector {
                         }
                     }
                 }
-                if out.len() == before_router {
+                if out.len() == before_router && !is_creator_buyback_mode {
                     let progs: Vec<String> = tx
                         .instructions
                         .iter()
@@ -827,14 +936,50 @@ impl SignalDetector {
                     );
                 }
             }
+
+            // Mode C validation: keep only genuine Creator / Fee-Sweeper Buybacks (>= 0.5 SOL, >5 slots after launch)
+            // and strip balance-drop Shield 2 (pre_balance = 0) for un-guarded Slot +0 execution (Fhbh1D HSPg7t8t pattern).
+            if is_creator_buyback_mode && out.len() > out_start_idx {
+                let mut kept = Vec::new();
+                for mut ev in out.drain(out_start_idx..) {
+                    let is_own_token_later = self
+                        .creator_mints
+                        .get(&(kol.pubkey, ev.mint))
+                        .map(|s| tx.slot > (*s).saturating_add(5))
+                        .unwrap_or(false);
+                    let is_fee_sweeper = self.fee_sweepers.contains(&kol.pubkey);
+                    let spend_ok = match &ev.kind {
+                        TriggerKind::KolBuy { estimated_kol_spend, .. } => *estimated_kol_spend >= 500_000_000,
+                        _ => false,
+                    };
+                    if (is_own_token_later || is_fee_sweeper) && spend_ok {
+                        if let TriggerKind::KolBuy { pre_balance, balance_threshold, .. } = &mut ev.kind {
+                            *pre_balance = 0;
+                            *balance_threshold = 0;
+                        }
+                        info!(
+                            slot = tx.slot,
+                            mint = %super::types::pubkey_to_bs58(&ev.mint),
+                            creator = %super::types::pubkey_to_bs58(&kol.pubkey),
+                            own_token = is_own_token_later,
+                            fee_sweeper = is_fee_sweeper,
+                            "LocalShred 0-block CREATOR / DEV BUYBACK detected (Mode C) -> firing Slot +0 backrun"
+                        );
+                        kept.push(ev);
+                    }
+                }
+                out.extend(kept);
+            }
         }
 
         // 2. 0-Block Launch Detector (Pump.fun CreateV2 / Raydium LaunchLab Initialize).
-        let filter = self
-            .launch_filter
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        //    Always record (creator, mint) for Mode C Buyback tracking even on skipped/dead launches!
+        for ix in &tx.instructions {
+            if let Some(launch) = parse_launch_ix(ix) {
+                self.record_creator_mint(launch.creator, launch.mint, tx.slot);
+            }
+        }
+        let filter = filter_snapshot;
         if filter.enabled {
             // Check if a bundled dev buy accompanies the launch instruction in the same tx.
             let bundled_buys: Vec<ParsedBuy> = tx

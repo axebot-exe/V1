@@ -67,7 +67,7 @@ export const WalletsSchema = z.object({
 });
 
 export const StrategySchema = z.object({
-  modes: z.object({ kol_backrun: z.boolean(), pumpfun_create_snipe: z.boolean(), generic_quote_snipe: z.boolean() }),
+  modes: z.object({ kol_backrun: z.boolean(), pumpfun_create_snipe: z.boolean(), creator_buyback: z.boolean().default(true), generic_quote_snipe: z.boolean() }),
   default_buy_sol: sol(0.01, 100),
   min_buy_sol: sol(0.01, 100),
   max_buy_sol: sol(0.01, 100),
@@ -203,7 +203,7 @@ export const DEFAULT_CONFIG: BotConfig = {
     max_hot_wallet_sol: 50,
   },
   strategy: {
-    modes: { kol_backrun: true, pumpfun_create_snipe: false, generic_quote_snipe: false },
+    modes: { kol_backrun: true, pumpfun_create_snipe: false, creator_buyback: true, generic_quote_snipe: false },
     default_buy_sol: 0.5, min_buy_sol: 0.1, max_buy_sol: 8,
     max_curve_reserve_sol: 60, slippage_bps: 800, default_kol_margin_sol: 0.02,
     buy_slot_ttl: { min: 0, max: 4 },

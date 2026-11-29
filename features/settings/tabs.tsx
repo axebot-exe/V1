@@ -129,6 +129,7 @@ export function StrategyTab() {
       <Section title="Modes" desc="Each mode can be switched live.">
         <ToggleField path="strategy.modes.kol_backrun" label="KOL copy-trade backrun" desc="Buy in the same slot after a watched wallet’s buy lands." />
         <ToggleField path="strategy.modes.pumpfun_create_snipe" label="0-block Pump.fun CreateV2 snipe" desc="Buy in the creation slot of new Pump.fun tokens." />
+        <ToggleField path="strategy.modes.creator_buyback" label="0-block Creator / Dev buyback (Mode C)" desc="Backrun token creators and fee-sweeping dev wallets buying back into their own Pump.fun or PumpSwap tokens at Slot +0." />
         <ToggleField path="strategy.modes.generic_quote_snipe" label="Generic-quote snipe" desc="Pools quoted in BONK, xStocks and other non-SOL mints." />
       </Section>
       <Section title="Buy sizing & guards">

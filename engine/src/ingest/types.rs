@@ -86,6 +86,13 @@ pub struct LaunchFilterConfig {
     pub require_metadata_uri: bool,
     /// Bot own buy size in lamports when sniping a 0-block launch (hot-reloaded from strategy.default_buy_sol).
     pub default_buy_lamports: u64,
+    /// Mode C: 0-block Creator / Fee-Sweeper Buyback backrun engine (Fhbh1D HSPg7t8t pattern).
+    #[serde(default = "default_true")]
+    pub creator_buyback_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for LaunchFilterConfig {
@@ -98,6 +105,7 @@ impl Default for LaunchFilterConfig {
             blocked_keywords: Vec::new(),
             require_metadata_uri: true,
             default_buy_lamports: 50_000_000,       // 0.05 SOL safe default until config.apply syncs
+            creator_buyback_enabled: true,
         }
     }
 }
