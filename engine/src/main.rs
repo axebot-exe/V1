@@ -601,7 +601,20 @@ async fn connect_bridge_once(
                                                 _ => Venue::PumpFun,
                                             };
                                             let raw_slot = t.get("slot").and_then(|v| v.as_u64()).unwrap_or(0);
-                                            let slot = if raw_slot > 0 { raw_slot } else { ctx.shredstream.latest_slot() };
+                                            let latest_shred_slot = ctx.shredstream.latest_slot();
+                                            let kind_check = t.get("kind").and_then(|v| v.as_str()).unwrap_or("kol_buy");
+                                            let max_stale = if kind_check == "kol_buy" { 2u64 } else { 3u64 };
+                                            if raw_slot > 0 && latest_shred_slot > raw_slot.saturating_add(max_stale) {
+                                                info!(
+                                                    mint = mint_s,
+                                                    kind = kind_check,
+                                                    trigger_slot = raw_slot,
+                                                    latest_slot = latest_shred_slot,
+                                                    "Dropping stale bridge trigger.dispatch (exceeds Lighthouse TTL)"
+                                                );
+                                                continue;
+                                            }
+                                            let slot = if raw_slot > 0 { raw_slot } else { latest_shred_slot };
                                             let buy_size_sol = t.get("buySizeSol").and_then(|v| v.as_f64()).unwrap_or(0.1).clamp(0.01, 50.0);
                                             let max_curve_sol = t.get("maxCurveReserveSol").and_then(|v| v.as_f64()).unwrap_or(55.0);
                                             let dex_accounts: Vec<PubkeyBytes> = t
@@ -1139,7 +1152,7 @@ async fn main() {
                         .get(i * 3)
                         .and_then(|v| v.pointer("/data/0"))
                         .and_then(|v| v.as_str());
-                    let (price_sol, v_sol_lamports) = if pos.venue == Venue::PumpSwap && pos.dex_accounts.len() > 8 {
+                    let (price_sol, v_sol_lamports, real_sol_lamports) = if pos.venue == Venue::PumpSwap && pos.dex_accounts.len() > 8 {
                         let q_b64 = vals
                             .get(i * 3 + 2)
                             .and_then(|v| v.pointer("/data/0"))
@@ -1152,9 +1165,9 @@ async fn main() {
                                 let base_tok = u64::from_le_bytes(base_buf[64..72].try_into().unwrap_or([0; 8])) as f64 / 1e6;
                                 let quote_sol = u64::from_le_bytes(quote_buf[64..72].try_into().unwrap_or([0; 8]));
                                 let px = if base_tok > 0.0 { (quote_sol as f64 / 1e9) / base_tok } else { 0.0 };
-                                (px, quote_sol)
+                                (px, quote_sol, quote_sol)
                             }
-                            _ => (0.0, 30_000_000_000),
+                            _ => (0.0, 30_000_000_000, 30_000_000_000),
                         }
                     } else {
                         match b64.and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) {
@@ -1169,10 +1182,15 @@ async fn main() {
                                 }
                                 let v_tokens = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8])) as f64 / 1e6;
                                 let v_sol = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
+                                let real_sol = if buf.len() >= 40 {
+                                    u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8]))
+                                } else {
+                                    v_sol.saturating_sub(30_000_000_000)
+                                };
                                 let px = if v_tokens > 0.0 { (v_sol as f64 / 1e9) / v_tokens } else { 0.0 };
-                                (px, v_sol)
+                                (px, v_sol, real_sol)
                             }
-                            _ => (0.0, 30_000_000_000),
+                            _ => (0.0, 30_000_000_000, 30_000_000_000),
                         }
                     };
                     let tok_b64 = vals
@@ -1213,8 +1231,11 @@ async fn main() {
                         .get(&pos.mint)
                         .map(|&t| now_ms().saturating_sub(t) < 1_000)
                         .unwrap_or(false);
-                    if raw_tok_bal > 0 && price_sol > 0.0 && !sell_cooling_down {
-                        if let Some(order) = exit_mgr.on_price_update(&pos.mint, price_sol, ui_tokens, v_sol_lamports, now_secs) {
+                    if raw_tok_bal > 0 && price_sol > 0.0 {
+                        if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs) {
+                            if sell_cooling_down && order.sell_pct < 100 {
+                                continue;
+                            }
                             last_sell_at.insert(pos.mint, now_ms());
                             info!(
                                 mint = %bs58::encode(&pos.mint).into_string(),
@@ -1373,6 +1394,7 @@ async fn main() {
                 .unwrap_or_default();
             tokio::time::sleep(Duration::from_secs(15)).await;
             let mut ticker = tokio::time::interval(Duration::from_secs(300));
+            let mut skip_atas: std::collections::HashSet<PubkeyBytes> = std::collections::HashSet::new();
             loop {
                 ticker.tick().await;
                 let open_mints: std::collections::HashSet<String> = rent_exits
@@ -1446,6 +1468,9 @@ async fn main() {
                         }
                         let Some(ata_str) = item.get("pubkey").and_then(|x| x.as_str()) else { continue };
                         let Ok(ata_pk) = pubkey_from_bs58(ata_str) else { continue };
+                        if skip_atas.contains(&ata_pk) {
+                            continue;
+                        }
                         close_ixs.push(whal_engine::executor::InstructionSpec {
                             label: "rent_reclaim_close_ata",
                             program_id: prog_pk,
@@ -1514,11 +1539,18 @@ async fn main() {
                     Ok(r) => {
                         let txt = r.text().await.unwrap_or_default();
                         if txt.contains(r#""error""#) {
+                            // Quarantine the first ATA in the rejected batch so 1 uncloseable Token-2022 ATA never wedges the sweeper.
+                            if let Some(first_ix) = built.instructions.get(2) {
+                                if let Some(acc) = first_ix.accounts.first() {
+                                    skip_atas.insert(acc.pubkey);
+                                }
+                            }
                             warn!(
                                 closed_atas = count,
+                                quarantined = skip_atas.len(),
                                 sig = %sig_bs58,
                                 rpc_resp = %&txt[..txt.len().min(180)],
-                                "Rent-reclaim sweeper RPC preflight rejected batch"
+                                "Rent-reclaim sweeper RPC preflight rejected batch (quarantined offending ATA)"
                             );
                         } else {
                             info!(

@@ -112,21 +112,17 @@ impl ExecutorService {
                     .map(|c| {
                         c.landers
                             .iter()
-                            .filter(|l| l.enabled && l.fanout > 0 && !l.endpoint_url.trim().is_empty())
-                            .map(|l| {
-                                let conns = if l.id == LanderId::Jito {
-                                    1
-                                } else {
-                                    l.fanout.clamp(1, 5)
-                                };
-                                (l.endpoint_url.clone(), conns)
-                            })
+                            .filter(|l| l.enabled && l.fanout > 0 && !l.endpoint_url.trim().is_empty() && l.id != LanderId::Jito)
+                            .map(|l| (l.endpoint_url.clone(), l.fanout.clamp(1, 5)))
                             .collect()
                     })
                     .unwrap_or_default();
                 for (url, conns) in targets {
                     let ping_url = if url.contains("blockrazor.xyz") {
                         url.replace("/sendTransaction", "/health")
+                    } else if url.contains("nozomi.temporal.xyz") {
+                        let base = url.split('?').next().unwrap_or(&url).trim_end_matches('/');
+                        format!("{base}/ping")
                     } else {
                         url
                     };

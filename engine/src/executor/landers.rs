@@ -231,7 +231,7 @@ impl LanderFanOut {
         slippage_bps: u64,
     ) -> Vec<VariantDispatch> {
         let mut variants = Vec::new();
-        for lander in landers {
+        for (lander_idx, lander) in landers.iter().enumerate() {
             if !lander.enabled || lander.fanout == 0 {
                 continue;
             }
@@ -276,7 +276,7 @@ impl LanderFanOut {
                 let mut v1_cfg = base_v1_cfg;
                 v1_cfg.priority_fee_lamports = v1_cfg
                     .priority_fee_lamports
-                    .saturating_add((idx as u64) * 100);
+                    .saturating_add(((lander_idx * 16 + idx) as u64) * 100);
 
                 let is_token_2022_mint = trigger.dex_accounts.contains(&TOKEN_2022_PROGRAM_ID);
                 let use_standalone_guard_for_pumpswap = trigger.venue == Venue::PumpSwap;
@@ -291,19 +291,18 @@ impl LanderFanOut {
                         const V_SOL_INIT: u128 = 30_000_000_000;
                         const V_TOK_INIT: u128 = 1_073_000_000_000_000;
                         const K: u128 = V_SOL_INIT * V_TOK_INIT;
-                        let dev_in = if *initial_dev_buy_lamports > 0 {
-                            (*initial_dev_buy_lamports as u128 * 99) / 100
+                        if *initial_dev_buy_lamports == 0 {
+                            1
                         } else {
-                            // Conservative fallback if bridge didn't supply dev buy size
-                            2_000_000_000u128
-                        };
+                        let dev_in = (*initial_dev_buy_lamports as u128 * 9875) / 10_000;
                         let v_sol = V_SOL_INIT + dev_in;
                         let v_tok = K / v_sol;
-                        let net_in = ((*dev_buy_lamports).clamp(10_000_000, 50_000_000_000) as u128 * 99) / 100;
+                        let net_in = ((*dev_buy_lamports).clamp(10_000_000, 50_000_000_000) as u128 * 9875) / 10_000;
                         let expected = (v_tok * net_in) / (v_sol + net_in);
                         let slip = slippage_bps.clamp(800, 3500) as u128;
                         let floored = (expected * (10_000 - slip)) / 10_000;
                         (floored as u64).max(1)
+                        }
                     }
                     _ => 1,
                 };

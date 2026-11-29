@@ -138,6 +138,18 @@ impl ExitEngine {
         curve_reserve_lamports: u64,
         now_secs: u64,
     ) -> Option<ExitOrder> {
+        self.on_price_update_with_real_sol(mint, current_unit_price_sol, current_ui_tokens, curve_reserve_lamports, curve_reserve_lamports, now_secs)
+    }
+
+    pub fn on_price_update_with_real_sol(
+        &self,
+        mint: &PubkeyBytes,
+        current_unit_price_sol: f64,
+        current_ui_tokens: f64,
+        v_sol_lamports: u64,
+        real_sol_lamports: u64,
+        now_secs: u64,
+    ) -> Option<ExitOrder> {
         let policy = self.policy.read().map(|g| g.clone()).unwrap_or_default();
         let mut entry = self.positions.get_mut(mint)?;
         let pos = entry.value_mut();
@@ -155,8 +167,8 @@ impl ExitEngine {
             pos.peak_price_sol = current_unit_price_sol;
         }
 
-        // 1. Emergency liquidity floor protection -> 100% exit + rent reclaim
-        if policy.curve_floor_enabled && curve_reserve_lamports < policy.min_liquidity_floor_lamports {
+        // 1. Emergency liquidity floor protection (uses REAL SOL reserves, not 30+ vSOL) -> 100% exit + rent reclaim
+        if policy.curve_floor_enabled && real_sol_lamports < policy.min_liquidity_floor_lamports {
             return Some(ExitOrder {
                 mint: *mint,
                 sell_pct: 100,
@@ -167,7 +179,7 @@ impl ExitEngine {
 
         // 1a. Pre-graduation 100% take-profit (~94% Pump.fun curve = 108 vSOL) so winning runners
         // lock in full profit cleanly before migration locks the bonding curve (Custom: 6005).
-        if pos.venue == Venue::PumpFun && curve_reserve_lamports >= 108_000_000_000 {
+        if pos.venue == Venue::PumpFun && v_sol_lamports >= 108_000_000_000 {
             return Some(ExitOrder {
                 mint: *mint,
                 sell_pct: 100,
@@ -364,10 +376,15 @@ impl ExitEngine {
         if self.positions.is_empty() {
             return Vec::new();
         }
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let mut out = Vec::new();
         for entry in self.positions.iter() {
             let p = entry.value();
-            if p.token_balance > 0 && p.creator.as_ref() == Some(signer) {
+            let freshly_opened = now_secs.saturating_sub(p.opened_at_secs) <= 6;
+            if (p.token_balance > 0 || freshly_opened) && p.creator.as_ref() == Some(signer) {
                 out.push(p.clone());
             }
         }

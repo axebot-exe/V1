@@ -71,7 +71,13 @@ export function PositionsTab({ rows, unit }: { rows: Position[]; unit: 'USD' | '
 }
 
 // ---------------- closed positions ----------------
-const EXIT_TONE: Record<string, 'neutral' | 'warn'> = { 'Liquidity floor': 'warn', 'Time cap': 'warn' };
+function exitTone(reason: string): 'neutral' | 'warn' | 'bad' | 'ok' {
+  const r = reason.toLowerCase();
+  if (r.includes('stop-loss') || r.includes('fail-fast') || r.includes('dev dump')) return 'bad';
+  if (r.includes('floor') || r.includes('time') || r.includes('breakeven')) return 'warn';
+  if (r.includes('tp') || r.includes('ladder') || r.includes('pre-grad')) return 'ok';
+  return 'neutral';
+}
 
 export function ClosedTab({ rows, unit }: { rows: ClosedPosition[]; unit: 'USD' | 'SOL' }) {
   const { state, toast } = useTerminal();
@@ -97,7 +103,7 @@ export function ClosedTab({ rows, unit }: { rows: ClosedPosition[]; unit: 'USD' 
                 <NumCell top={<span className="inline-flex items-center gap-2"><span className={tone(pnl)}>{unit === 'USD' ? usd(pnl, c.solUsd, true) : `${fmtSol(pnl, 4, true)} SOL`}</span><PctChip v={pct} /></span>}
                   bottom={unit === 'USD' ? `${fmtSol(pnl, 4, true)} SOL` : usd(pnl, c.solUsd, true)} />
               </RTd>
-              <RTd className="hidden sm:table-cell"><StatusChip tone={EXIT_TONE[c.exitReason] ?? 'neutral'}>{c.exitReason}</StatusChip></RTd>
+              <RTd className="hidden sm:table-cell"><StatusChip tone={exitTone(c.exitReason)}>{c.exitReason}</StatusChip></RTd>
               <RTd right className="hidden md:table-cell">
                 {c.slotDelta != null ? (
                   <NumCell

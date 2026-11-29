@@ -106,9 +106,36 @@ export class ControlPlane extends EventEmitter {
     return +(baseFeeSol + prioritySol + landerTip + dupRevertsSol).toFixed(6);
   }
 
-  /** Updates persisted KOL win/loss/PnL stats when a Paper Mode KOL position closes. */
+  /** Returns the configured HTTP RPC URL with `network.rpc_api_key` appended when needed. */
+  rpcHttpUrl(): string {
+    const raw = process.env.SOLANA_RPC_URL || this.cfg.config.network.rpc_primary_url || 'https://api.mainnet-beta.solana.com';
+    let apiKey: string | null = null;
+    try { apiKey = this.secrets.reveal('network.rpc_api_key').toString('utf8').trim() || null; } catch { /* unset */ }
+    if (!apiKey) return raw;
+    try {
+      const u = new URL(raw);
+      if (!u.searchParams.has('api-key') && !u.pathname.includes(apiKey)) {
+        u.searchParams.set('api-key', apiKey);
+      }
+      return u.toString();
+    } catch {
+      return raw;
+    }
+  }
+
+  /** O(1) in-memory open positions reader (avoids full SQLite snapshot on high-frequency WS ticks). */
+  openPositions(): Position[] {
+    return this.rt?.positions ?? [];
+  }
+
+  /** Lightweight KOL list reader for hot-path WS filters. */
+  listKolsCached(): Kol[] {
+    return this.db.listKols();
+  }
+
+  /** Updates persisted KOL win/loss/PnL stats when a Live KOL position closes (never pollutes live stats with Paper). */
   private recordPaperKolOutcome(closed: ClosedPosition) {
-    if (!closed.kolId) return;
+    if (!closed.kolId || closed.id.startsWith('cl_paper_')) return;
     const kol = this.db.getKol(closed.kolId);
     if (!kol) return;
     const net = closed.proceedsSol - closed.entrySol;
@@ -129,6 +156,11 @@ export class ControlPlane extends EventEmitter {
   /** Forwards a live mainnet KOL or launch trigger over the bridge to the Rust engine when RUNNING. */
   dispatchLiveTrigger(trigger: BridgeTriggerPayload) {
     if (this.engineStatus !== 'RUNNING' || this.engineSource !== 'bridge') return;
+    // LocalShred on the Rust engine already detects Pump.fun launches 200-500ms faster;
+    // dropping redundant PumpPortal bridge launch dispatches prevents +4..+7 slot Custom(6001) reverts.
+    if (trigger.kind === 'launch' && this.lastEngineSlotAt > 0 && Date.now() - this.lastEngineSlotAt < 10_000) {
+      return;
+    }
     void this.engine.command({ type: 'trigger.dispatch', trigger }).catch((e) => {
       console.warn(`[control] trigger.dispatch rejected for $${trigger.symbol ?? trigger.mint.slice(0, 6)}: ${(e as Error).message}`);
     });
@@ -265,7 +297,17 @@ export class ControlPlane extends EventEmitter {
       }
       case 'burst_dispatched':
         this.lastEngineBurstAt = Date.now();
-        r.feed = [e.burst, ...r.feed.filter((x) => x.id !== e.burst.id)].slice(0, 200);
+        r.feed = [
+          e.burst,
+          ...r.feed.filter((x) => {
+            if (x.id === e.burst.id) return false;
+            // Supersede any recent fanout=0 discovery row for the same mint so Live Signals never shows duplicate Missed + Filled rows.
+            if (e.burst.fanout > 0 && x.fanout === 0 && x.mint === e.burst.mint && Math.abs(e.burst.ts - x.ts) < 60_000) {
+              return false;
+            }
+            return true;
+          }),
+        ].slice(0, 200);
         this.db.insertBurst(e.burst, null);
         // Update live lander telemetry counters when a real fan-out burst fills over the bridge.
         if (e.burst.outcome === 'filled' && e.burst.fanout > 0 && r.landers.length) {
@@ -313,6 +355,8 @@ export class ControlPlane extends EventEmitter {
         if (e.closed) {
           r.closed = [e.closed, ...r.closed].slice(0, 5000);
           this.db.insertClosed(e.closed);
+          void this.resolveClosedLandingSlot(e.closed.id, e.closed.mint, e.closed.buySlot ?? null);
+          this.cloud?.syncClosed(e.closed);
           closedBatch.push(e.closed);
         } else {
           const nextMints = new Set(enriched.map((p) => p.mint));
@@ -408,7 +452,7 @@ export class ControlPlane extends EventEmitter {
   /** Background non-blocking resolver: records exact real on-chain buySlot + slotDelta on closed live & paper trades. */
   private async resolveClosedLandingSlot(closedId: string, mint: string, knownBuySlot?: number | null) {
     const wallet = this.cfg.config.wallets.hot_wallet_pubkey;
-    const rpcUrl = this.cfg.config.network.rpc_primary_url || 'https://api.mainnet-beta.solana.com';
+    const rpcUrl = this.rpcHttpUrl();
     if (!mint) return;
     const isPaper = typeof knownBuySlot === 'number' && knownBuySlot > 0;
     if (!isPaper && !wallet) return;
@@ -505,6 +549,7 @@ export class ControlPlane extends EventEmitter {
         if (idx >= 0) {
           const updated = { ...this.rt.closed[idx], buySlot: finalBuySlot, slotDelta };
           this.rt.closed[idx] = updated;
+          this.cloud?.syncClosed(updated);
           this.publish({ type: 'position_updated', ts: Date.now(), positions: this.rt.positions, closed: updated });
         }
       }

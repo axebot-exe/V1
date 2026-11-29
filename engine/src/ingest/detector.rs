@@ -34,10 +34,10 @@ pub const PUMPSWAP_PROGRAM_ID: PubkeyBytes = [
 
 /// Raydium LaunchLab (`LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj`)
 pub const LAUNCHLAB_PROGRAM_ID: PubkeyBytes = [
-    0x04, 0x67, 0x9c, 0x35, 0x2f, 0x14, 0x59, 0x72,
-    0xa1, 0x92, 0x83, 0x74, 0x65, 0x56, 0x47, 0x38,
-    0x29, 0x1a, 0x0b, 0xfc, 0xed, 0xde, 0xcf, 0xb0,
-    0xa1, 0x92, 0x83, 0x74, 0x65, 0x56, 0x47, 0x01,
+    0x05, 0x61, 0xb6, 0x4a, 0x71, 0xd4, 0x45, 0xb7,
+    0x98, 0xbd, 0x9e, 0x99, 0x2f, 0x3d, 0x55, 0x43,
+    0x55, 0xf8, 0xd5, 0xb4, 0xd9, 0xc3, 0x5f, 0xbc,
+    0x6e, 0xb9, 0xf8, 0x0a, 0x98, 0x28, 0x53, 0xe7,
 ];
 
 /// 8-byte Anchor discriminators for buy and launch instructions.
@@ -129,7 +129,13 @@ fn build_local_pumpfun_buy_accounts(
     );
     let fee_recipient = pick(1, if is_mayhem { PUMP_FEE_MAYHEM } else { PUMP_FEE_STD });
     let assoc_curve = pick(4, find_pda(&[&bonding_curve, &token_prog, &mint], &ATA_PROGRAM_ID));
-    let creator_vault = pick(9, find_pda(&[b"creator-vault", &creator], &PUMPFUN_PROGRAM_ID));
+    let derived_cv = find_pda(&[b"creator-vault", &creator], &PUMPFUN_PROGRAM_ID);
+    // For Fee-Sharing launches `creator` is already the sharing-config PDA; never overwrite with pre-sharing bundled_buy_accounts[9].
+    let creator_vault = if bundled_buy_accounts.is_empty() {
+        derived_cv
+    } else {
+        pick(9, derived_cv)
+    };
     let bc_v2 = pick(16, find_pda(&[b"bonding-curve-v2", &mint], &PUMPFUN_PROGRAM_ID));
     vec![
         PUMP_GLOBAL,        // [0] global
@@ -833,13 +839,13 @@ impl SignalDetector {
 
             for ix in &tx.instructions {
                 if let Some(launch) = parse_launch_ix(ix) {
-                    // Block known ruggers permanently + serial deployers (>=2/hr).
-                    if self.rugged_creators.contains(&launch.creator)
-                        || self.is_serial_deployer(launch.creator, detected_at_us)
-                    {
+                    if self.rugged_creators.contains(&launch.creator) {
                         continue;
                     }
                     if !self.matches_launch_filter(&launch, bundled_dev_buy, &filter) {
+                        continue;
+                    }
+                    if self.is_serial_deployer(launch.creator, detected_at_us) {
                         continue;
                     }
                     if self.is_duplicate_symbol_clone(&launch.symbol, detected_at_us) {
@@ -872,7 +878,7 @@ impl SignalDetector {
                             effective_creator,
                             launch.is_token_2022,
                             launch.is_mayhem,
-                            &bundled_buy_accounts,
+                            if is_fee_sharing { &[] } else { &bundled_buy_accounts },
                         )
                     } else if !bundled_buy_accounts.is_empty() {
                         bundled_buy_accounts.clone()
@@ -916,12 +922,9 @@ impl SignalDetector {
         if launch.is_mayhem {
             return false;
         }
-        let effective_min = 500_000_000u64;
+        let effective_min = filter.min_dev_buy_lamports.max(500_000_000);
         let effective_max = filter.max_dev_buy_lamports;
         if dev_buy < effective_min || dev_buy > effective_max {
-            return false;
-        }
-        if (990_000_000..=1_020_000_000).contains(&dev_buy) {
             return false;
         }
         if !filter.allowed_quote_mints.is_empty()

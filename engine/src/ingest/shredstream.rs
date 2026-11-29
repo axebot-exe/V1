@@ -108,6 +108,8 @@ pub fn spawn_alt_cache_loader(rpc_url: String) {
             .unwrap_or_default();
         let mut batch: Vec<PubkeyBytes> = Vec::with_capacity(32);
         let mut ticker = tokio::time::interval(Duration::from_millis(10));
+        let mut dirty_disk = false;
+        let mut last_disk_save = std::time::Instant::now();
         loop {
             tokio::select! {
                 Some(pk) = rx.recv() => {
@@ -119,6 +121,11 @@ pub fn spawn_alt_cache_loader(rpc_url: String) {
                     }
                 }
                 _ = ticker.tick() => {
+                    if dirty_disk && last_disk_save.elapsed() >= Duration::from_secs(30) {
+                        dirty_disk = false;
+                        last_disk_save = std::time::Instant::now();
+                        let _ = tokio::task::spawn_blocking(save_alt_cache_to_disk);
+                    }
                     if batch.is_empty() {
                         continue;
                     }
@@ -153,8 +160,15 @@ pub fn spawn_alt_cache_loader(rpc_url: String) {
                                             }
                                         }
                                         if !addrs.is_empty() {
-                                            if cache.len() > 4_000 {
-                                                cache.clear();
+                                            if cache.len() > 6_000 {
+                                                let evict: Vec<PubkeyBytes> = cache
+                                                    .iter()
+                                                    .take(500)
+                                                    .map(|e| *e.key())
+                                                    .collect();
+                                                for k in evict {
+                                                    cache.remove(&k);
+                                                }
                                             }
                                             cache.insert(alt_pk, addrs);
                                             inserted = true;
@@ -163,15 +177,20 @@ pub fn spawn_alt_cache_loader(rpc_url: String) {
                                     }
                                 }
                             }
-                            if !inserted {
-                                pending.remove(&alt_pk);
-                            }
+                            let _ = inserted;
+                            // ALWAYS remove from ALT_PENDING after fetch so evicted ALTs can be re-fetched!
+                            pending.remove(&alt_pk);
                         }
                     }
                 }
             }
             if any_new {
-                save_alt_cache_to_disk();
+                dirty_disk = true;
+                if last_disk_save.elapsed() >= Duration::from_secs(30) {
+                    dirty_disk = false;
+                    last_disk_save = std::time::Instant::now();
+                    let _ = tokio::task::spawn_blocking(save_alt_cache_to_disk);
+                }
             }
             if !fetched_ok {
                 for pk in &to_fetch {
@@ -288,8 +307,24 @@ impl ShredStreamIngestor {
                                         d if d == DISC_SELL || d == DISC_SELL_V2 || d == DISC_SELL_V3
                                     )
                             });
-                            // Also catch router-wrapped KOL/dev sells (Axiom/Photon/Bloom/Trojan) after entry slot + 1
+                            // Also catch router-wrapped KOL/dev sells (Axiom/Photon/Bloom/Trojan) after entry slot + 1,
+                            // while excluding direct/router BUY instructions so KOL add-on buys never panic-dump!
+                            let is_known_buy = tx.instructions.iter().any(|ix| {
+                                ix.data.len() >= 8
+                                    && matches!(
+                                        &ix.data[0..8],
+                                        d if d == super::detector::DISC_PUMPFUN_BUY
+                                            || d == super::detector::DISC_PUMPFUN_BUY_V2
+                                            || d == super::detector::DISC_PUMPFUN_BUY_V3
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_SOL_IN
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_SOL_IN_V2
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_SOL_IN_V3
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_QUOTE_IN_V2
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_QUOTE_IN_V3
+                                    )
+                            });
                             let is_router_sell = !is_direct_sell
+                                && !is_known_buy
                                 && tx.slot > pos.opened_slot.saturating_add(1)
                                 && tx.instructions.iter().any(|ix| {
                                     ix.accounts.contains(&pos.mint)
@@ -520,10 +555,15 @@ where
             let static_keys = msg.static_account_keys();
             let num_req_sigs = msg.header().num_required_signatures as usize;
             let mut keep = false;
+            let mut matched_signer = false;
             for (i, pk) in static_keys.iter().enumerate() {
                 let b = pk.to_bytes();
-                if keep_key(&b, i < num_req_sigs) {
+                let is_sig = i < num_req_sigs;
+                if keep_key(&b, is_sig) {
                     keep = true;
+                    if is_sig {
+                        matched_signer = true;
+                    }
                     break;
                 }
             }
@@ -554,7 +594,10 @@ where
                                 all_keys.push(table.get(w_idx as usize).copied().unwrap_or([0u8; 32]));
                             }
                         } else {
-                            request_alt_if_missing(alt_pk);
+                            // Only fetch unseen ALTs for matched KOL / open-position signers (prevents retail Pump.fun ALT flood).
+                            if matched_signer {
+                                request_alt_if_missing(alt_pk);
+                            }
                             for _ in &lookup.writable_indexes {
                                 all_keys.push([0u8; 32]);
                             }

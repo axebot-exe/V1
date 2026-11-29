@@ -18,7 +18,11 @@ const LIMITS: Record<Exclude<LimitClass, 'none'>, RateLimiter> = {
 
 export function clientIp(req: IncomingMessage, trustProxy: boolean) {
   if (trustProxy) {
-    const xff = String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim();
+    const parts = String(req.headers['x-forwarded-for'] ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const xff = parts.length ? parts[parts.length - 1] : '';
     if (xff) return xff;
   }
   return req.socket.remoteAddress ?? 'unknown';

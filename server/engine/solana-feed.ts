@@ -464,7 +464,7 @@ export class SolanaLiveFeed {
       if (!msg.mint) return;
 
       // 1. Live mainnet trade update for an open Shadow paper position -> real mark-to-market PnL + full exit engine.
-      if ((msg.txType === 'buy' || msg.txType === 'sell') && this.paper.has(msg.mint)) {
+      if (this.cp.engineStatus === 'SHADOW' && (msg.txType === 'buy' || msg.txType === 'sell') && this.paper.has(msg.mint)) {
         this.onPaperTrade(msg.mint, msg.vSolInBondingCurve, msg.vTokensInBondingCurve);
         // 1b. Instant exit on dev dump or mirrored KOL sell (if position is still open after tick)
         if (msg.txType === 'sell' && msg.traderPublicKey && this.paper.has(msg.mint)) {
@@ -475,7 +475,7 @@ export class SolanaLiveFeed {
             return;
           }
           if (entry.pos.kolId) {
-            const kol = this.cp.snapshot().kols.find((k) => k.id === entry.pos.kolId && k.pubkey === msg.traderPublicKey);
+            const kol = this.cp.listKolsCached().find((k) => k.id === entry.pos.kolId && k.pubkey === msg.traderPublicKey);
             if (kol) {
               this.closePaperPosition(msg.mint, `Mirrored KOL sell (${kol.label})`);
               return;
@@ -486,7 +486,7 @@ export class SolanaLiveFeed {
 
       // 1c. Live Mode (RUNNING): instant Dev-Dump Exit + ruggedCreators learning + PumpPortal KOL Mirror Sell
       if (msg.txType === 'sell' && msg.traderPublicKey && this.cp.engineStatus === 'RUNNING') {
-        const livePos = this.cp.snapshot().positions.find((p) => !p.id.startsWith('paper_') && p.mint === msg.mint);
+        const livePos = this.cp.openPositions().find((p) => !p.id.startsWith('paper_') && p.mint === msg.mint);
         if (livePos) {
           const creator = this.liveCreators.get(msg.mint);
           if (creator && msg.traderPublicKey === creator) {
@@ -495,7 +495,7 @@ export class SolanaLiveFeed {
             return;
           }
           if (this.watchedKolKeys.has(msg.traderPublicKey)) {
-            const kol = this.cp.snapshot().kols.find((k) => k.pubkey === msg.traderPublicKey);
+            const kol = this.cp.listKolsCached().find((k) => k.pubkey === msg.traderPublicKey);
             if (kol && livePos.kolId === kol.id) {
               this.cp.dispatchLiveMirrorSell(msg.mint, kol.label);
               return;
@@ -1068,7 +1068,10 @@ export class SolanaLiveFeed {
         if (bcV2Pda && dexAccounts.length >= 17) dexAccounts[16] = bcV2Pda;
       }
 
-      const realOpen = this.cp.snapshot().positions.filter((x) => !x.id.startsWith('paper_'));
+      const curSlot = this.cp.currentSlot();
+      const maxTtl = this.cp.configState().config.strategy.buy_slot_ttl.max;
+      if (curSlot > 0 && p.slot > 0 && curSlot - p.slot > maxTtl) return;
+      const realOpen = this.cp.openPositions().filter((x) => !x.id.startsWith('paper_'));
       if (realOpen.length >= 5 || realOpen.some((x) => x.mint === p.mint)) return;
       if (p.normSym) this.recentBoughtSymbols.set(p.normSym, Date.now());
       if (p.creator) {
@@ -1371,8 +1374,9 @@ export class SolanaLiveFeed {
       if (this.seenKolSigs.has(msg.signature) && !msg.venueOverride) return;
       this.markKolSigSeen(msg.signature);
     }
-    const kol = this.cp.snapshot().kols.find((k) => k.enabled && k.pubkey === msg.traderPublicKey);
+    const kol = this.cp.listKolsCached().find((k) => k.enabled && k.pubkey === msg.traderPublicKey);
     if (!kol) return;
+    if (typeof msg.solAmount === 'number' && msg.solAmount > 0 && msg.solAmount < kol.triggerMargin) return;
     if (msg.vSolInBondingCurve && msg.vSolInBondingCurve > kol.maxCurveReserveSol) return;
 
     const ts = Date.now();
@@ -1404,8 +1408,9 @@ export class SolanaLiveFeed {
       // Direct-native Rust executor supports Pump.fun bonding-curve + PumpSwap AMM (with atomic WSOL wrap/unwrap).
       if (ev.venue !== 'Pump.fun' && ev.venue !== 'PumpSwap') return;
       if (ev.venue === 'PumpSwap' && (!msg.dexAccounts || msg.dexAccounts.length < 17)) return;
-      const realOpen = this.cp.snapshot().positions.filter((p) => !p.id.startsWith('paper_'));
+      const realOpen = this.cp.openPositions().filter((p) => !p.id.startsWith('paper_'));
       if (realOpen.length >= 5 || realOpen.some((p) => p.mint === msg.mint)) return;
+      if (this.solBalance > 0 && this.solBalance <= 0.11) return;
       const maxAffordable = this.solBalance > 0.11 ? +(this.solBalance - 0.06).toFixed(4) : kol.buySizeSol;
       const liveBuySol = Math.max(0.05, Math.min(kol.buySizeSol, maxAffordable));
       if (this.pumpWs?.readyState === WebSocket.OPEN) {

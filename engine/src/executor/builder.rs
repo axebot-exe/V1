@@ -402,9 +402,14 @@ impl TxBuilder {
                 data: cu_limit,
             });
 
+            let micro_lamports_per_cu = p
+                .v1_config
+                .priority_fee_lamports
+                .saturating_mul(1_000_000)
+                / (p.v1_config.compute_unit_limit.max(1) as u64);
             let mut cu_price = Vec::with_capacity(9);
-            cu_price.push(3u8); // SetComputeUnitPrice (micro-lamports)
-            cu_price.extend_from_slice(&p.v1_config.priority_fee_lamports.to_le_bytes());
+            cu_price.push(3u8); // SetComputeUnitPrice (micro-lamports per CU)
+            cu_price.extend_from_slice(&micro_lamports_per_cu.to_le_bytes());
             ixs.push(InstructionSpec {
                 label: "compute_budget_price",
                 program_id: COMPUTE_BUDGET_PROGRAM_ID,

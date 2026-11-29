@@ -98,7 +98,7 @@ export function routes(env: Env, db: Db, cp: ControlPlane): Route[] {
     // ---------- custom wallets ----------
     { method: 'GET', path: '/api/wallets', auth: true, limit: 'read', handler: async () => {
       const rows = db.listWallets();
-      const rpcUrl = process.env.SOLANA_RPC_URL || cp.configState().config.network.rpc_primary_url || 'https://api.mainnet-beta.solana.com';
+      const rpcUrl = cp.rpcHttpUrl();
       const bals = await fetchSolBalances(rpcUrl, rows.map((w) => w.pubkey));
       return { items: rows.map((w) => ({ ...w, sol: bals[w.pubkey] ?? 0 })) };
     } },
@@ -122,7 +122,7 @@ export function routes(env: Env, db: Db, cp: ControlPlane): Route[] {
       const wallet = { id: `wal_${randomUUID().slice(0, 10)}`, label, pubkey: parsed.pubkey, kind: parsed.kind, createdAt: Date.now() };
       db.insertWallet(wallet);
       db.audit({ ...actor(c), action: 'wallet.add', target: wallet.id, detail: { label, pubkey: wallet.pubkey, kind: wallet.kind } });
-      const rpcUrl = process.env.SOLANA_RPC_URL || cp.configState().config.network.rpc_primary_url || 'https://api.mainnet-beta.solana.com';
+      const rpcUrl = cp.rpcHttpUrl();
       const bals = await fetchSolBalances(rpcUrl, [wallet.pubkey]);
       c.res.statusCode = 201;
       return { wallet: { ...wallet, sol: bals[wallet.pubkey] ?? 0 } };
