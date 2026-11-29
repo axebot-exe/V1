@@ -472,19 +472,32 @@ async fn submit_variant(
         })
     };
 
+    static ZEROSLOT_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static ASTRALANE_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static NOZOMI_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static BLOCKRAZOR_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
     let effective_tok = v
         .auth_token
         .clone()
         .filter(|s| !s.is_empty())
         .or_else(|| {
             if target_url.contains("0slot.trade") {
-                std::env::var("WHAL_ZEROSLOT_API_KEY").ok().filter(|s| !s.is_empty())
+                ZEROSLOT_KEY
+                    .get_or_init(|| std::env::var("WHAL_ZEROSLOT_API_KEY").ok().filter(|s| !s.is_empty()))
+                    .clone()
             } else if target_url.contains("astralane.io") {
-                std::env::var("WHAL_ASTRALANE_API_KEY").ok().filter(|s| !s.is_empty())
+                ASTRALANE_KEY
+                    .get_or_init(|| std::env::var("WHAL_ASTRALANE_API_KEY").ok().filter(|s| !s.is_empty()))
+                    .clone()
             } else if target_url.contains("nozomi.temporal.xyz") {
-                std::env::var("WHAL_NOZOMI_API_KEY").ok().filter(|s| !s.is_empty())
+                NOZOMI_KEY
+                    .get_or_init(|| std::env::var("WHAL_NOZOMI_API_KEY").ok().filter(|s| !s.is_empty()))
+                    .clone()
             } else if is_blockrazor {
-                std::env::var("WHAL_BLOCKRAZOR_API_KEY").ok().filter(|s| !s.is_empty())
+                BLOCKRAZOR_KEY
+                    .get_or_init(|| std::env::var("WHAL_BLOCKRAZOR_API_KEY").ok().filter(|s| !s.is_empty()))
+                    .clone()
             } else {
                 None
             }

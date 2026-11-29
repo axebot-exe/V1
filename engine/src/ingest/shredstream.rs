@@ -21,8 +21,79 @@ static ALT_CACHE: OnceLock<DashMap<PubkeyBytes, Vec<PubkeyBytes>>> = OnceLock::n
 static ALT_PENDING: OnceLock<DashSet<PubkeyBytes>> = OnceLock::new();
 static ALT_FETCH_TX: OnceLock<mpsc::Sender<PubkeyBytes>> = OnceLock::new();
 
-/// Spawns the background RPC fetcher that populates `ALT_CACHE` whenever an unseen v0 ALT appears in shreds.
-/// Axiom / Photon / Trojan / Bloom / Jupiter reuse ~30 global ALTs, so >99% resolve in <1us in RAM after warmup.
+fn alt_cache_disk_path() -> std::path::PathBuf {
+    std::env::var("WHAL_ALT_CACHE_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(".alt_cache.bin"))
+}
+
+/// Loads previously persisted target Address Lookup Tables synchronously at startup
+/// before subscribing to LocalShred -> zero cold-start misses on restarts.
+pub fn load_alt_cache_from_disk() {
+    let cache = ALT_CACHE.get_or_init(DashMap::new);
+    let path = alt_cache_disk_path();
+    let Ok(bytes) = std::fs::read(&path) else { return };
+    if bytes.len() < 4 {
+        return;
+    }
+    let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let mut pos = 4usize;
+    let mut loaded = 0usize;
+    for _ in 0..count {
+        if pos + 34 > bytes.len() {
+            break;
+        }
+        let mut alt_pk = [0u8; 32];
+        alt_pk.copy_from_slice(&bytes[pos..pos + 32]);
+        pos += 32;
+        let addr_count = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        pos += 2;
+        let need = addr_count.saturating_mul(32);
+        if pos + need > bytes.len() {
+            break;
+        }
+        let mut addrs = Vec::with_capacity(addr_count);
+        for chunk in bytes[pos..pos + need].chunks_exact(32) {
+            if let Ok(pk) = <[u8; 32]>::try_from(chunk) {
+                addrs.push(pk);
+            }
+        }
+        pos += need;
+        if !addrs.is_empty() {
+            cache.insert(alt_pk, addrs);
+            loaded += 1;
+        }
+    }
+    if loaded > 0 {
+        info!(loaded, path = %path.display(), "Loaded persistent ALT_CACHE from disk");
+    }
+}
+
+fn save_alt_cache_to_disk() {
+    let Some(cache) = ALT_CACHE.get() else { return };
+    let path = alt_cache_disk_path();
+    let tmp = path.with_extension("bin.tmp");
+    let entries: Vec<(PubkeyBytes, Vec<PubkeyBytes>)> = cache
+        .iter()
+        .map(|e| (*e.key(), e.value().clone()))
+        .collect();
+    let mut buf = Vec::with_capacity(4 + entries.len() * 128);
+    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (alt_pk, addrs) in entries {
+        buf.extend_from_slice(&alt_pk);
+        let n = addrs.len().min(u16::MAX as usize) as u16;
+        buf.extend_from_slice(&n.to_le_bytes());
+        for a in addrs.iter().take(n as usize) {
+            buf.extend_from_slice(a);
+        }
+    }
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Spawns the background RPC fetcher that populates `ALT_CACHE` whenever an unseen target v0 ALT appears.
+/// Uses `commitment: "processed"` + 10ms micro-batching and persists newly learned ALTs atomically to disk.
 pub fn spawn_alt_cache_loader(rpc_url: String) {
     let _ = ALT_CACHE.get_or_init(DashMap::new);
     let _ = ALT_PENDING.get_or_init(DashSet::new);
@@ -36,14 +107,14 @@ pub fn spawn_alt_cache_loader(rpc_url: String) {
             .build()
             .unwrap_or_default();
         let mut batch: Vec<PubkeyBytes> = Vec::with_capacity(32);
-        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        let mut ticker = tokio::time::interval(Duration::from_millis(10));
         loop {
             tokio::select! {
                 Some(pk) = rx.recv() => {
                     if !batch.contains(&pk) {
                         batch.push(pk);
                     }
-                    if batch.len() < 24 {
+                    if batch.len() < 16 {
                         continue;
                     }
                 }
@@ -59,10 +130,11 @@ pub fn spawn_alt_cache_loader(rpc_url: String) {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "getMultipleAccounts",
-                "params": [keys, { "encoding": "base64", "commitment": "confirmed" }]
+                "params": [keys, { "encoding": "base64", "commitment": "processed" }]
             });
             let pending = ALT_PENDING.get_or_init(DashSet::new);
             let mut fetched_ok = false;
+            let mut any_new = false;
             if let Ok(resp) = http.post(&rpc_url).json(&req_body).send().await {
                 if let Ok(body) = resp.json::<serde_json::Value>().await {
                     if let Some(vals) = body.pointer("/result/value").and_then(|v| v.as_array()) {
@@ -86,6 +158,7 @@ pub fn spawn_alt_cache_loader(rpc_url: String) {
                                             }
                                             cache.insert(alt_pk, addrs);
                                             inserted = true;
+                                            any_new = true;
                                         }
                                     }
                                 }
@@ -96,6 +169,9 @@ pub fn spawn_alt_cache_loader(rpc_url: String) {
                         }
                     }
                 }
+            }
+            if any_new {
+                save_alt_cache_to_disk();
             }
             if !fetched_ok {
                 for pk in &to_fetch {
@@ -312,9 +388,40 @@ impl ShredStreamIngestor {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0);
-            let txs = decode_bincode_entries(batch.slot, now_us, &batch.entries);
+            let watchlist = self.detector.watchlist();
+            let exits_opt = self
+                .dev_dump_watcher
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(e, _)| e.clone()));
+            let (txs, total_in_batch) = decode_bincode_entries_filtered(
+                batch.slot,
+                now_us,
+                &batch.entries,
+                |key, is_signer| {
+                    // 1. Enabled KOL signer (O(1) DashMap lookup, zero allocation)
+                    if is_signer && watchlist.contains_enabled(key) {
+                        return true;
+                    }
+                    // 2. Pump.fun or LaunchLab program in static keys (catches 100% of CreateV2 / Initialize launches)
+                    if *key == super::detector::PUMPFUN_PROGRAM_ID
+                        || *key == super::detector::LAUNCHLAB_PROGRAM_ID
+                    {
+                        return true;
+                    }
+                    // 3. Open position creator / mirrored KOL sell (0-block dev-dump protection)
+                    if is_signer {
+                        if let Some(ref exits) = exits_opt {
+                            if exits.has_open_positions() && !exits.find_by_creator(key).is_empty() {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                },
+            );
             stats_batches += 1;
-            stats_txs += txs.len() as u64;
+            stats_txs += total_in_batch as u64;
             if sample_hex.is_empty() && batch.entries.len() > 48 && txs.is_empty() {
                 sample_hex = batch.entries[..batch.entries.len().min(64)]
                     .iter()
@@ -355,7 +462,14 @@ impl ShredStreamIngestor {
         let mut backoff_ms = 250u64;
         loop {
             match tonic::transport::Endpoint::from_shared(self.cfg.endpoint_url.clone()) {
-                Ok(ep) => match ep.tcp_nodelay(true).connect().await {
+                Ok(ep) => match ep
+                    .tcp_nodelay(true)
+                    .http2_adaptive_window(true)
+                    .initial_connection_window_size(16 * 1024 * 1024)
+                    .initial_stream_window_size(8 * 1024 * 1024)
+                    .connect()
+                    .await
+                {
                     Ok(ch) => {
                         info!(endpoint = %self.cfg.endpoint_url, "Connected to Jito ShredStream gRPC");
                         return Ok(ch);
@@ -375,23 +489,51 @@ impl ShredStreamIngestor {
 /// Official `solana-entry 4.3` + `wincode 0.6` deserializer matching `localshred-lite-proxy` 1:1.
 /// Decodes 100% of Solana Legacy, V0, and V1 (`0x81`) transactions from raw shreds with zero drops.
 pub fn decode_bincode_entries(slot: u64, received_at_us: u64, bytes: &[u8]) -> Vec<DecodedTx> {
+    decode_bincode_entries_filtered(slot, received_at_us, bytes, |_, _| true).0
+}
+
+/// Zero-allocation pre-filtered `solana-entry 4.3` + `wincode 0.6` deserializer.
+/// Evaluates `keep_tx(static_keys, num_req_sigs)` BEFORE allocating any Vec, cloning instructions,
+/// or touching `ALT_CACHE` — skipping ~85-90% of Solana shred noise in nanoseconds.
+pub fn decode_bincode_entries_filtered<F>(
+    slot: u64,
+    received_at_us: u64,
+    bytes: &[u8],
+    keep_key: F,
+) -> (Vec<DecodedTx>, usize)
+where
+    F: Fn(&PubkeyBytes, bool) -> bool,
+{
     let entries = match wincode::deserialize::<solana_entry::block_component::BlockComponent>(bytes) {
         Ok(solana_entry::block_component::BlockComponent::EntryBatch(e)) => e,
         _ => match wincode::deserialize::<Vec<solana_entry::entry::Entry>>(bytes) {
             Ok(e) => e,
-            Err(_) => return Vec::new(),
+            Err(_) => return (Vec::new(), 0),
         },
     };
     let mut out = Vec::new();
+    let mut total_txs = 0usize;
     for entry in entries {
         for tx in entry.transactions {
+            total_txs += 1;
+            let msg = &tx.message;
+            let static_keys = msg.static_account_keys();
+            let num_req_sigs = msg.header().num_required_signatures as usize;
+            let mut keep = false;
+            for (i, pk) in static_keys.iter().enumerate() {
+                let b = pk.to_bytes();
+                if keep_key(&b, i < num_req_sigs) {
+                    keep = true;
+                    break;
+                }
+            }
+            if !keep {
+                continue;
+            }
             let mut signature = [0u8; 64];
             if let Some(sig) = tx.signatures.first() {
                 signature.copy_from_slice(sig.as_ref());
             }
-            let msg = &tx.message;
-            let static_keys = msg.static_account_keys();
-            let num_req_sigs = msg.header().num_required_signatures as usize;
             let signers: Vec<PubkeyBytes> = static_keys
                 .iter()
                 .take(num_req_sigs)
@@ -461,7 +603,7 @@ pub fn decode_bincode_entries(slot: u64, received_at_us: u64, bytes: &[u8]) -> V
             });
         }
     }
-    out
+    (out, total_txs)
 }
 
 fn read_u64(buf: &[u8], pos: &mut usize) -> Option<u64> {

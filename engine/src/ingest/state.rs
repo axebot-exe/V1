@@ -88,6 +88,10 @@ impl WatchlistCache {
     }
 
     #[inline]
+    pub fn contains_enabled(&self, signer: &PubkeyBytes) -> bool {
+        self.by_wallet.get(signer).map(|r| r.enabled).unwrap_or(false)
+    }
+
     pub fn match_signer(&self, signer: &PubkeyBytes) -> Option<KolRule> {
         self.by_wallet
             .get(signer)

@@ -8,6 +8,10 @@
 //! - Step 9: `exits` (ExitEngine + Lighthouse) & `treasury` (Jupiter V6 / ZeroFi WSOL -> USDC Sweeper)
 //! - Step 10: `safety` (Hard Circuit Breakers + Shadow Mode + NonceHealthMonitor) & `metrics` (Prometheus `/metrics` + `/health`)
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use std::env;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -887,6 +891,7 @@ async fn main() {
         LaunchFilterConfig::default(),
         None,
     );
+    whal_engine::ingest::shredstream::load_alt_cache_from_disk();
     let _shred_handle = ingest.shredstream.clone().spawn_live();
     let _geyser_handle = ingest.geyser.clone().spawn_live();
 

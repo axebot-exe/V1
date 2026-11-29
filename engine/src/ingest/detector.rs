@@ -450,6 +450,11 @@ impl SignalDetector {
         self.rugged_creators.insert(creator);
     }
 
+    #[inline]
+    pub fn watchlist(&self) -> &WatchlistCache {
+        &self.watchlist
+    }
+
     pub fn update_launch_filter(&self, next: LaunchFilterConfig) {
         if let Ok(mut guard) = self.launch_filter.write() {
             *guard = next;

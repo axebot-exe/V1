@@ -98,34 +98,48 @@ impl ExecutorService {
     }
 
     /// Pre-warms HTTP/TCP/TLS connections to all enabled SWQoS landers every 5s
-    /// so Slot-0 bursts incur 0ms handshake latency.
+    /// (`lander.fanout` concurrent sockets per host; Jito capped at 1 for 1 req/s limit)
+    /// and ALWAYS drains response bodies so `reqwest`/`hyper` returns warm sockets to the pool.
     pub fn spawn_keepalive(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let client = self.fanout.http_client();
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 ticker.tick().await;
-                let urls: Vec<String> = self
+                let targets: Vec<(String, usize)> = self
                     .cfg
                     .read()
                     .map(|c| {
                         c.landers
                             .iter()
-                            .filter(|l| l.enabled && !l.endpoint_url.trim().is_empty())
-                            .map(|l| l.endpoint_url.clone())
+                            .filter(|l| l.enabled && l.fanout > 0 && !l.endpoint_url.trim().is_empty())
+                            .map(|l| {
+                                let conns = if l.id == LanderId::Jito {
+                                    1
+                                } else {
+                                    l.fanout.clamp(1, 5)
+                                };
+                                (l.endpoint_url.clone(), conns)
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
-                for url in urls {
-                    let c = client.clone();
+                for (url, conns) in targets {
                     let ping_url = if url.contains("blockrazor.xyz") {
                         url.replace("/sendTransaction", "/health")
                     } else {
                         url
                     };
-                    tokio::spawn(async move {
-                        let _ = c.get(&ping_url).send().await;
-                    });
+                    for _ in 0..conns {
+                        let c = client.clone();
+                        let u = ping_url.clone();
+                        tokio::spawn(async move {
+                            if let Ok(resp) = c.get(&u).send().await {
+                                // CRITICAL: drain body so hyper keeps the TCP/TLS socket alive in the pool.
+                                let _ = resp.bytes().await;
+                            }
+                        });
+                    }
                 }
             }
         })
@@ -345,10 +359,13 @@ impl ExecutorService {
                 // ONLY once `raw_tok_bal > 0` is confirmed on-chain (prevents ghost positions when a Jito TX reverts).
 
                 // Fhbh1D same-slot 25% opening TP1 via Program #4 percentage sell router (skipped in direct native mode until token balance is read)
-                let direct_native = std::env::var("WHAL_DIRECT_NATIVE_DEX")
-                    .ok()
-                    .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
-                    .unwrap_or(false);
+                static DIRECT_NATIVE_DEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let direct_native = *DIRECT_NATIVE_DEX.get_or_init(|| {
+                    std::env::var("WHAL_DIRECT_NATIVE_DEX")
+                        .ok()
+                        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                        .unwrap_or(false)
+                });
                 if !direct_native {
                     if let Some(order) = tp_order {
                         let progs = self.fanout.programs();
