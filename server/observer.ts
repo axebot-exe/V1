@@ -65,6 +65,7 @@ export interface ObserverReport {
     oversizedForWallet: boolean;
   }>;
   findings: ObserverFinding[];
+  vpsAgent?: Record<string, unknown> | null;
   plainTextSummary: string;
 }
 
@@ -339,6 +340,12 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
     ...findings.map((f, i) => `  ${i + 1}. [${f.severity.toUpperCase()} | ${f.impactScore}/10 | ${f.category}] ${f.title}\n     Evidence: ${f.evidence}\n     Action:   ${f.action}`),
   ];
 
+  let vpsAgent: Record<string, unknown> | null = null;
+  try {
+    const rawAgent = db.getMeta('vps_agent_status');
+    if (rawAgent) vpsAgent = JSON.parse(rawAgent) as Record<string, unknown>;
+  } catch { /* ignore malformed meta */ }
+
   return {
     generatedAt: Date.now(),
     engineStatus: snap.engine?.status ?? 'PAUSED',
@@ -363,6 +370,7 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
     landerWinners,
     kolAudit,
     findings,
+    vpsAgent,
     plainTextSummary: lines.join('\n'),
   };
 }
