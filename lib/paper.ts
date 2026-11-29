@@ -34,10 +34,15 @@ export function readPaperResetAt(): number {
 
 export function usePaperBalance(): [number, (next: number) => void] {
   const [paperStartSol, setPaperStartSol] = useState<number>(DEFAULT_PAPER_SOL);
+  const [, setResetAt] = useState<number>(0);
 
   useEffect(() => {
     setPaperStartSol(readPaperBalance());
-    const sync = () => setPaperStartSol(readPaperBalance());
+    setResetAt(readPaperResetAt());
+    const sync = () => {
+      setPaperStartSol(readPaperBalance());
+      setResetAt(readPaperResetAt());
+    };
     window.addEventListener(PAPER_EVENT, sync);
     window.addEventListener('storage', sync);
     return () => {
@@ -47,10 +52,12 @@ export function usePaperBalance(): [number, (next: number) => void] {
   }, []);
 
   const update = useCallback((next: number) => {
+    const now = Date.now();
     setPaperStartSol(next);
+    setResetAt(now);
     try {
       localStorage.setItem(PAPER_BAL_KEY, String(next));
-      localStorage.setItem(PAPER_RESET_AT_KEY, String(Date.now()));
+      localStorage.setItem(PAPER_RESET_AT_KEY, String(now));
       window.dispatchEvent(new Event(PAPER_EVENT));
     } catch { /* ignore */ }
   }, []);
