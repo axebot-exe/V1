@@ -34,10 +34,10 @@ pub const PUMPSWAP_PROGRAM_ID: PubkeyBytes = [
 
 /// Raydium LaunchLab (`LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj`)
 pub const LAUNCHLAB_PROGRAM_ID: PubkeyBytes = [
-    0x05, 0x61, 0xb6, 0x4a, 0x71, 0xd4, 0x45, 0xb7,
-    0x98, 0xbd, 0x9e, 0x99, 0x2f, 0x3d, 0x55, 0x43,
-    0x55, 0xf8, 0xd5, 0xb4, 0xd9, 0xc3, 0x5f, 0xbc,
-    0x6e, 0xb9, 0xf8, 0x0a, 0x98, 0x28, 0x53, 0xe7,
+    0x05, 0x04, 0x3b, 0x95, 0x4d, 0xca, 0x26, 0xe1,
+    0xef, 0x91, 0xb5, 0x2c, 0x4f, 0x8f, 0x89, 0xaf,
+    0x8a, 0x6f, 0x5a, 0xc8, 0xc6, 0x21, 0x56, 0xf1,
+    0x71, 0xcf, 0x0f, 0x21, 0xac, 0x51, 0xc9, 0x22,
 ];
 
 /// 8-byte Anchor discriminators for buy and launch instructions.
@@ -552,9 +552,20 @@ impl SignalDetector {
             }
 
             // Router-wrapped KOL buys (Axiom / Photon / Bloom / Trojan / Jupiter):
-            // Scan outer router accounts for contiguous Pump.fun or PumpSwap CPI account slices at 0-block.
+            // Never classify a direct/router SELL (DISC_SELL / V2 / V3 or SPL CloseAccount) as a KOL Buy!
+            const DISC_SELL: [u8; 8] = [0x33, 0xe6, 0x85, 0xa4, 0x01, 0x7f, 0x83, 0xad];
+            const DISC_SELL_V2: [u8; 8] = [0x5d, 0xf6, 0x82, 0x3c, 0xe7, 0xe9, 0x40, 0xb2];
+            const DISC_SELL_V3: [u8; 8] = [0x1c, 0x92, 0xde, 0x77, 0x26, 0xc4, 0x69, 0xd5];
+            let has_sell_or_close = tx.instructions.iter().any(|ix| {
+                (ix.data.len() >= 8
+                    && matches!(&ix.data[0..8], d if d == DISC_SELL || d == DISC_SELL_V2 || d == DISC_SELL_V3))
+                    || ((ix.program_id == crate::executor::SPL_TOKEN_PROGRAM_ID
+                        || ix.program_id == crate::executor::TOKEN_2022_PROGRAM_ID)
+                        && ix.data.len() == 1
+                        && ix.data[0] == 9)
+            });
             let before_router = out.len();
-            if !found_direct {
+            if !found_direct && !has_sell_or_close {
                 'router_scan: for ix in &tx.instructions {
                     let accs = &ix.accounts;
                     if accs.len() >= 16 && accs.contains(&PUMPFUN_PROGRAM_ID) {

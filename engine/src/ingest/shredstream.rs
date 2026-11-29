@@ -323,8 +323,17 @@ impl ShredStreamIngestor {
                                             || d == super::detector::DISC_PUMPFUN_BUY_EXACT_QUOTE_IN_V3
                                     )
                             });
+                            // For opaque router txs, require a CloseAccount (opcode 9) OR non-KOL dev creator
+                            // so KOLs scaling into a position via Axiom/Photon/Padre never trigger false panic-dumps.
+                            let has_close_account = tx.instructions.iter().any(|ix| {
+                                (ix.program_id == crate::executor::SPL_TOKEN_PROGRAM_ID
+                                    || ix.program_id == crate::executor::TOKEN_2022_PROGRAM_ID)
+                                    && ix.data.len() == 1
+                                    && ix.data[0] == 9
+                            });
                             let is_router_sell = !is_direct_sell
                                 && !is_known_buy
+                                && (pos.kol_id.is_none() || has_close_account)
                                 && tx.slot > pos.opened_slot.saturating_add(1)
                                 && tx.instructions.iter().any(|ix| {
                                     ix.accounts.contains(&pos.mint)

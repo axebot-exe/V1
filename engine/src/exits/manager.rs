@@ -138,9 +138,10 @@ impl ExitEngine {
         curve_reserve_lamports: u64,
         now_secs: u64,
     ) -> Option<ExitOrder> {
-        self.on_price_update_with_real_sol(mint, current_unit_price_sol, current_ui_tokens, curve_reserve_lamports, curve_reserve_lamports, now_secs)
+        self.on_price_update_with_real_sol(mint, current_unit_price_sol, current_ui_tokens, curve_reserve_lamports, curve_reserve_lamports, now_secs, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_price_update_with_real_sol(
         &self,
         mint: &PubkeyBytes,
@@ -149,6 +150,7 @@ impl ExitEngine {
         v_sol_lamports: u64,
         real_sol_lamports: u64,
         now_secs: u64,
+        allow_partial: bool,
     ) -> Option<ExitOrder> {
         let policy = self.policy.read().map(|g| g.clone()).unwrap_or_default();
         let mut entry = self.positions.get_mut(mint)?;
@@ -276,6 +278,10 @@ impl ExitEngine {
                 close_account: true,
                 reason: "Moonbag max hold",
             });
+        }
+
+        if !allow_partial {
+            return None;
         }
 
         // 4. Instant Opening Take-Profit (+18% pop -> sell instant_tp_pct, e.g. 25%)

@@ -303,26 +303,17 @@ impl ExecutorService {
             .first()
             .map(|v| v.tx.ephemeral_token_account)
             .unwrap_or([0u8; 32]);
-        let summary = self.fanout.fan_out(trigger.trigger_slot, variants, shadow).await;
-        let outcome = if shadow {
-            "shadow"
-        } else if summary.winner.is_some() {
-            "filled"
+        // Pre-register position BEFORE fan_out so LocalShred 0-block Dev-Dump protection is active during Slots +1/+2.
+        let is_token_2022 = trigger.dex_accounts.contains(&TOKEN_2022_PROGRAM_ID);
+        let token_program = if is_token_2022 {
+            TOKEN_2022_PROGRAM_ID
         } else {
-            "missed"
+            SPL_TOKEN_PROGRAM_ID
         };
-
-        // Register filled position in ExitEngine so automated TP/SL & manual sells have full PDA accounts.
-        if summary.winner.is_some() && !shadow {
-            if let Some(exits) = &self.exit_engine {
+        let tp_order = if !shadow {
+            self.exit_engine.as_ref().and_then(|exits| {
                 let high_conviction = matches!(trigger.kind, TriggerKind::KolBuy { .. });
-                let is_token_2022 = trigger.dex_accounts.contains(&TOKEN_2022_PROGRAM_ID);
-                let token_program = if is_token_2022 {
-                    TOKEN_2022_PROGRAM_ID
-                } else {
-                    SPL_TOKEN_PROGRAM_ID
-                };
-                let tp_order = exits.register_position(
+                exits.register_position(
                     crate::exits::ManagedPosition {
                         mint: trigger.mint,
                         pool_or_curve: trigger.pool_pda,
@@ -350,7 +341,29 @@ impl ExecutorService {
                         },
                     },
                     high_conviction,
-                );
+                )
+            })
+        } else {
+            None
+        };
+
+        let summary = self.fanout.fan_out(trigger.trigger_slot, variants, shadow).await;
+        let outcome = if shadow {
+            "shadow"
+        } else if summary.winner.is_some() {
+            "filled"
+        } else {
+            "missed"
+        };
+
+        if summary.winner.is_none() && !shadow {
+            if let Some(exits) = &self.exit_engine {
+                exits.remove_position(&trigger.mint);
+            }
+        }
+
+        if summary.winner.is_some() && !shadow {
+            if self.exit_engine.is_some() {
                 // Note: live UI `position_updated` is emitted by the 1s on-chain ExitEngine monitor
                 // ONLY once `raw_tok_bal > 0` is confirmed on-chain (prevents ghost positions when a Jito TX reverts).
 

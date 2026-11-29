@@ -13,7 +13,7 @@ import { RateLimiter, verifyJwt } from './security';
 const MAX_BUFFER = 1_000_000; // bytes; above this, drop high-rate events for that client
 const DROPPABLE: TelemetryType[] = ['slot_tick', 'landers_updated', 'session_updated'];
 
-interface Client { ws: WebSocket; authed: boolean; events: Set<TelemetryType> | '*'; ip: string; exp: number }
+interface Client { ws: WebSocket; authed: boolean; events: Set<TelemetryType> | '*'; ip: string; exp: number; jti: string }
 
 export function attachTelemetry(env: Env, db: Db, cp: ControlPlane, isAllowed: (ip: string) => boolean) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
@@ -25,7 +25,7 @@ export function attachTelemetry(env: Env, db: Db, cp: ControlPlane, isAllowed: (
     const now = Date.now();
     for (const c of clients) {
       if (!c.authed || c.ws.readyState !== WebSocket.OPEN) continue;
-      if (c.exp * 1000 < now) { c.ws.close(4401, 'Token expired'); continue; }
+      if (c.exp * 1000 < now || (c.jti && db.isRevoked(c.jti))) { c.ws.close(4401, 'Session ended'); continue; }
       if (c.events !== '*' && !c.events.has(e.type)) continue;
       if (c.ws.bufferedAmount > MAX_BUFFER && DROPPABLE.includes(e.type)) continue;
       c.ws.send(data);
@@ -43,7 +43,7 @@ export function attachTelemetry(env: Env, db: Db, cp: ControlPlane, isAllowed: (
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
-      const c: Client = { ws, authed: false, events: '*', ip, exp: 0 };
+      const c: Client = { ws, authed: false, events: '*', ip, exp: 0, jti: '' };
       clients.add(c);
       const timer = setTimeout(() => { if (!c.authed) ws.close(4401, 'Authenticate within 5 seconds'); }, 5000);
       ws.on('close', () => { clearTimeout(timer); clients.delete(c); });
@@ -54,7 +54,7 @@ export function attachTelemetry(env: Env, db: Db, cp: ControlPlane, isAllowed: (
         if (m.type === 'auth') {
           const claims = verifyJwt(env.jwtSecret, String(m.token ?? ''), (j) => db.isRevoked(j));
           if (!claims) { ws.close(4401, 'Invalid token'); return; }
-          c.authed = true; c.exp = claims.exp;
+          c.authed = true; c.exp = claims.exp; c.jti = claims.jti;
           clearTimeout(timer);
           ws.send(JSON.stringify({ type: 'ready', engineSource: cp.engineSource }));
           return;

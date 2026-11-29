@@ -1009,7 +1009,12 @@ async fn main() {
         let dump_watchlist = ingest.watchlist.clone();
         let dump_hot = hot_wallet_pubkey;
         let dump_sell_router = env_pubkey("WHAL_SELL_ROUTER_PROGRAM_ID");
+        let dump_rpc = rpc_url.clone();
         tokio::spawn(async move {
+            let dump_http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap_or_default();
             let mut recent: std::collections::HashMap<PubkeyBytes, u64> = std::collections::HashMap::new();
             while let Some(mint) = dev_dump_rx.recv().await {
                 let now_ms = now_ms();
@@ -1018,11 +1023,40 @@ async fn main() {
                         continue;
                     }
                 }
-                recent.insert(mint, now_ms);
-                let Some(pos) = dump_exits.get_position(&mint) else { continue; };
+                let Some(mut pos) = dump_exits.get_position(&mint) else { continue; };
+                if pos.token_balance == 0 {
+                    // Freshly opened position: do a fast 3x150ms processed RPC read on our ephemeral ATA before giving up.
+                    let ata_str = bs58::encode(&pos.bot_token_account).into_string();
+                    for _ in 0..3 {
+                        let req = json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "getAccountInfo",
+                            "params": [ata_str, { "encoding": "base64", "commitment": "processed" }]
+                        });
+                        if let Ok(r) = dump_http.post(&dump_rpc).json(&req).send().await {
+                            if let Ok(v) = r.json::<Value>().await {
+                                if let Some(b64) = v.pointer("/result/value/data/0").and_then(|x| x.as_str()) {
+                                    if let Ok(buf) = base64::engine::general_purpose::STANDARD.decode(b64) {
+                                        if buf.len() >= 72 {
+                                            let bal = u64::from_le_bytes(buf[64..72].try_into().unwrap_or([0; 8]));
+                                            if bal > 0 {
+                                                pos.token_balance = bal;
+                                                dump_exits.set_token_balance(&mint, bal);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                }
                 if pos.token_balance == 0 {
                     continue;
                 }
+                recent.insert(mint, now_ms);
                 let token_prog = if pos.is_token_2022 {
                     whal_engine::executor::TOKEN_2022_PROGRAM_ID
                 } else {
@@ -1232,10 +1266,7 @@ async fn main() {
                         .map(|&t| now_ms().saturating_sub(t) < 1_000)
                         .unwrap_or(false);
                     if raw_tok_bal > 0 && price_sol > 0.0 {
-                        if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs) {
-                            if sell_cooling_down && order.sell_pct < 100 {
-                                continue;
-                            }
+                        if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, !sell_cooling_down) {
                             last_sell_at.insert(pos.mint, now_ms());
                             info!(
                                 mint = %bs58::encode(&pos.mint).into_string(),
@@ -1539,18 +1570,25 @@ async fn main() {
                     Ok(r) => {
                         let txt = r.text().await.unwrap_or_default();
                         if txt.contains(r#""error""#) {
-                            // Quarantine the first ATA in the rejected batch so 1 uncloseable Token-2022 ATA never wedges the sweeper.
-                            if let Some(first_ix) = built.instructions.get(2) {
-                                if let Some(acc) = first_ix.accounts.first() {
-                                    skip_atas.insert(acc.pubkey);
+                            // Parse exact InstructionError index from RPC response so ONLY the offending ATA is quarantined.
+                            let offending_idx = serde_json::from_str::<Value>(&txt)
+                                .ok()
+                                .and_then(|v| v.pointer("/error/data/err/InstructionError/0").and_then(|x| x.as_u64()))
+                                .map(|n| n as usize);
+                            if let Some(ix_idx) = offending_idx.filter(|&i| i >= 2) {
+                                if let Some(bad_ix) = built.instructions.get(ix_idx) {
+                                    if let Some(acc) = bad_ix.accounts.first() {
+                                        skip_atas.insert(acc.pubkey);
+                                    }
                                 }
                             }
                             warn!(
                                 closed_atas = count,
+                                offending_idx = ?offending_idx,
                                 quarantined = skip_atas.len(),
                                 sig = %sig_bs58,
                                 rpc_resp = %&txt[..txt.len().min(180)],
-                                "Rent-reclaim sweeper RPC preflight rejected batch (quarantined offending ATA)"
+                                "Rent-reclaim sweeper RPC preflight rejected batch"
                             );
                         } else {
                             info!(

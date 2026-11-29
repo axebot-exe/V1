@@ -1526,7 +1526,7 @@ export class SolanaLiveFeed {
 
   /** Sub-second on-chain Pump.fun bonding-curve reader via batch getMultipleAccounts (commitment: processed). */
   private async pollBondingCurvesOnChain() {
-    if (this.inFlightCurvePoll) return;
+    if (this.cp.engineStatus !== 'SHADOW' || this.inFlightCurvePoll) return;
     const targets: { mint: string; curve: string }[] = [];
     for (const [mint, e] of this.paper.entries()) {
       if (e.bondingCurveKey && e.pos.venue === 'Pump.fun' && e.bondingCurveKey !== mint) {
@@ -1615,6 +1615,7 @@ export class SolanaLiveFeed {
   }
 
   private async pollPaperPricesFromDexScreener() {
+    if (this.cp.engineStatus !== 'SHADOW') return;
     // Only poll DexScreener for mints WITHOUT an active on-chain bondingCurveKey (prevents stale DexScreener cache from flickering against live RPC!).
     const fallbackMints: string[] = [];
     for (const [mint, e] of this.paper.entries()) {
@@ -1792,6 +1793,7 @@ export class SolanaLiveFeed {
   }
 
   private sweepExpiredPaperPositions() {
+    if (this.cp.engineStatus !== 'SHADOW') return;
     const now = Date.now();
     const exits = this.cp.configState().config.exits;
     for (const [mint, entry] of this.paper.entries()) {
