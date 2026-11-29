@@ -181,13 +181,13 @@ function PhantomLogo() {
 function WalletPill() {
   const { state, toast } = useTerminal();
   const phantom = usePhantom();
-  const [paperStartSol] = usePaperBalance();
+  const [paperStartSol, , paperResetAt] = usePaperBalance();
   const { open, setOpen, ref } = usePopover();
   const [depositOpen, setDepositOpen] = useState(false);
   const b = state.balances, loading = state.connection === 'connecting';
   const isShadow = state.engine.status === 'SHADOW';
   const hotWallet = state.config?.config.wallets.hot_wallet_pubkey || phantom.publicKey || '';
-  const paperEquitySol = computePaperEquitySol(state, paperStartSol);
+  const paperEquitySol = computePaperEquitySol(state, paperStartSol, paperResetAt);
   const displaySol = isShadow
     ? paperEquitySol
     : phantom.connected && phantom.solBalance != null && b.sol === 0

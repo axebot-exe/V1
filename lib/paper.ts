@@ -32,9 +32,9 @@ export function readPaperResetAt(): number {
   }
 }
 
-export function usePaperBalance(): [number, (next: number) => void] {
+export function usePaperBalance(): [number, (next: number) => void, number] {
   const [paperStartSol, setPaperStartSol] = useState<number>(DEFAULT_PAPER_SOL);
-  const [, setResetAt] = useState<number>(0);
+  const [resetAt, setResetAt] = useState<number>(0);
 
   useEffect(() => {
     setPaperStartSol(readPaperBalance());
@@ -62,12 +62,11 @@ export function usePaperBalance(): [number, (next: number) => void] {
     } catch { /* ignore */ }
   }, []);
 
-  return [paperStartSol, update];
+  return [paperStartSol, update, resetAt];
 }
 
 /** Computes live Shadow Paper Wallet equity in SOL from starting bankroll + open paper positions + closed paper PnL since last balance reset. */
-export function computePaperEquitySol(state: TerminalState, startingSol: number): number {
-  const resetAt = readPaperResetAt();
+export function computePaperEquitySol(state: TerminalState, startingSol: number, resetAt = 0): number {
   const paperOpen = state.positions.filter((p) => p.id.startsWith('paper_'));
   const openCost = paperOpen.reduce((a, p) => a + p.entrySol, 0);
   const openVal = paperOpen.reduce((a, p) => a + p.tokens * p.price + (p.proceedsSol ?? 0), 0);

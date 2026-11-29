@@ -231,7 +231,7 @@ function WalletCard({
 export function WalletsView() {
   const { state, send, toast } = useTerminal();
   const phantom = usePhantom();
-  const [paperStartSol, setPaperStartSol] = usePaperBalance();
+  const [paperStartSol, setPaperStartSol, paperResetAt] = usePaperBalance();
   const [receiveAddr, setReceiveAddr] = useState<{ label: string; addr: string } | null>(null);
   const [paperModal, setPaperModal] = useState(false);
   const [paperInput, setPaperInput] = useState<string>(String(paperStartSol));
@@ -329,7 +329,7 @@ export function WalletsView() {
   const paperBuySol = state.config?.config.strategy.default_buy_sol ?? 1;
   const paperOpen = state.positions.filter((p) => p.id.startsWith('paper_'));
   const paperOpenVal = paperOpen.reduce((a, p) => a + p.tokens * p.price, 0);
-  const paperEquitySol = computePaperEquitySol(state, paperStartSol);
+  const paperEquitySol = computePaperEquitySol(state, paperStartSol, paperResetAt);
 
   const copyText = async (text: string, label = 'Address copied') => {
     try { await navigator.clipboard.writeText(text); toast(label, 'ok'); }

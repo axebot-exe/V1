@@ -443,8 +443,11 @@ impl ShredStreamIngestor {
                 now_us,
                 &batch.entries,
                 |key, is_signer| {
-                    // 1. Enabled KOL signer OR Mode C known creator/fee-sweeper (O(1) DashMap/DashSet, zero allocation)
-                    if is_signer && (watchlist.contains_enabled(key) || self.detector.is_known_creator(key)) {
+                    // 1. Enabled KOL signer OR Mode C known creator/fee-sweeper (only when Mode C is enabled)
+                    if is_signer
+                        && (watchlist.contains_enabled(key)
+                            || (self.detector.is_creator_buyback_enabled() && self.detector.is_known_creator(key)))
+                    {
                         return true;
                     }
                     // 2. Pump.fun or LaunchLab program in static keys (catches 100% of CreateV2 / Initialize launches)
@@ -565,12 +568,18 @@ where
             let num_req_sigs = msg.header().num_required_signatures as usize;
             let mut keep = false;
             let mut matched_signer = false;
+            let has_dex_prog = static_keys.iter().any(|pk| {
+                let b = pk.to_bytes();
+                b == super::detector::PUMPFUN_PROGRAM_ID || b == super::detector::PUMPSWAP_PROGRAM_ID
+            });
             for (i, pk) in static_keys.iter().enumerate() {
                 let b = pk.to_bytes();
                 let is_sig = i < num_req_sigs;
                 if keep_key(&b, is_sig) {
                     keep = true;
-                    if is_sig {
+                    // Only trigger background ALT RPC fetches when a matched signer is in a DEX tx
+                    // (prevents 20k retail known_creators from flooding ALT_CACHE on unrelated Solana txs).
+                    if is_sig && has_dex_prog {
                         matched_signer = true;
                     }
                     break;

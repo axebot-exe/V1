@@ -396,8 +396,10 @@ pub struct SignalDetector {
     creator_mints: dashmap::DashMap<(PubkeyBytes, PubkeyBytes), u64>,
     /// Mode C: O(1) signer set for zero-alloc ShredStream pre-filter (creators + fee-sweeping dev wallets).
     known_creators: dashmap::DashSet<PubkeyBytes>,
-    /// Mode C: dev wallets observed calling `collect_creator_fee` / `distribute_creator_fees` / `claim_creator_fee`.
-    fee_sweepers: dashmap::DashSet<PubkeyBytes>,
+    /// Mode C: `(sweeper_wallet, mint)` pairs learned from creator-fee claim instructions so Mode C only fires on swept tokens.
+    fee_sweeper_mints: dashmap::DashSet<(PubkeyBytes, PubkeyBytes)>,
+    /// Lock-free 0ns flag mirrored from `launch_filter.creator_buyback_enabled` for ShredStream pre-filter.
+    creator_buyback_flag: std::sync::atomic::AtomicBool,
 }
 
 impl SignalDetector {
@@ -406,6 +408,7 @@ impl SignalDetector {
         balances: BalanceCache,
         launch_filter: LaunchFilterConfig,
     ) -> Self {
+        let cb_en = launch_filter.creator_buyback_enabled;
         Self {
             watchlist,
             balances,
@@ -415,8 +418,14 @@ impl SignalDetector {
             rugged_creators: dashmap::DashSet::new(),
             creator_mints: dashmap::DashMap::new(),
             known_creators: dashmap::DashSet::new(),
-            fee_sweepers: dashmap::DashSet::new(),
+            fee_sweeper_mints: dashmap::DashSet::new(),
+            creator_buyback_flag: std::sync::atomic::AtomicBool::new(cb_en),
         }
+    }
+
+    #[inline]
+    pub fn is_creator_buyback_enabled(&self) -> bool {
+        self.creator_buyback_flag.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[inline]
@@ -446,14 +455,32 @@ impl SignalDetector {
         self.known_creators.insert(creator);
     }
 
-    fn record_fee_sweeper(&self, sweeper: PubkeyBytes) {
-        if self.fee_sweepers.len() > 10_000 {
-            let evict: Vec<PubkeyBytes> = self.fee_sweepers.iter().take(1_000).map(|k| *k).collect();
+    fn record_fee_sweeper_accounts(&self, sweeper: PubkeyBytes, accounts: &[PubkeyBytes]) {
+        if self.fee_sweeper_mints.len() > 20_000 {
+            let evict: Vec<(PubkeyBytes, PubkeyBytes)> = self
+                .fee_sweeper_mints
+                .iter()
+                .take(2_000)
+                .map(|k| *k)
+                .collect();
             for k in evict {
-                self.fee_sweepers.remove(&k);
+                self.fee_sweeper_mints.remove(&k);
             }
         }
-        self.fee_sweepers.insert(sweeper);
+        for &acc in accounts {
+            if acc != [0u8; 32]
+                && acc != sweeper
+                && acc != PUMPFUN_PROGRAM_ID
+                && acc != PUMPSWAP_PROGRAM_ID
+                && acc != WSOL_MINT
+                && acc != PUMP_GLOBAL
+                && acc != PUMP_EVENT_AUTH
+                && acc != PUMP_FEE_PROG
+                && acc != PUMP_FEE_CFG
+            {
+                self.fee_sweeper_mints.insert((sweeper, acc));
+            }
+        }
         self.known_creators.insert(sweeper);
     }
 
@@ -514,6 +541,8 @@ impl SignalDetector {
     }
 
     pub fn update_launch_filter(&self, next: LaunchFilterConfig) {
+        self.creator_buyback_flag
+            .store(next.creator_buyback_enabled, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut guard) = self.launch_filter.write() {
             *guard = next;
         }
@@ -538,7 +567,7 @@ impl SignalDetector {
                 )
             {
                 if let Some(&signer) = tx.signers.first() {
-                    self.record_fee_sweeper(signer);
+                    self.record_fee_sweeper_accounts(signer, &ix.accounts);
                 }
             }
         }
@@ -947,23 +976,23 @@ impl SignalDetector {
                         .get(&(kol.pubkey, ev.mint))
                         .map(|s| tx.slot > (*s).saturating_add(5))
                         .unwrap_or(false);
-                    let is_fee_sweeper = self.fee_sweepers.contains(&kol.pubkey);
-                    // For direct Pump.fun buys, enforce >= 0.5 SOL dev spend.
-                    // For router/Jupiter MultiHop buys (where estimated_kol_spend defaults to our buy_size_lamports),
-                    // check any top-level SystemProgram::Transfer (opcode 2) if present, else allow WSOL/MultiHop buybacks.
+                    let is_fee_sweeper = self.fee_sweeper_mints.contains(&(kol.pubkey, ev.mint));
+                    // Ignore small Jito/SWQoS tip transfers (<= 0.05 SOL) when measuring non-tip SOL transfer size.
                     let sys_transfer_max: u64 = tx
                         .instructions
                         .iter()
                         .filter(|ix| ix.program_id == SYSTEM_PROGRAM_ID && ix.data.len() >= 12 && ix.data[0..4] == [2, 0, 0, 0])
                         .filter_map(|ix| read_u64(&ix.data, 4))
+                        .filter(|&lamports| lamports > 50_000_000)
                         .max()
                         .unwrap_or(0);
                     let spend_ok = match &ev.kind {
-                        TriggerKind::KolBuy { estimated_kol_spend, buy_size_lamports, .. } => {
-                            if *estimated_kol_spend == *buy_size_lamports {
-                                sys_transfer_max == 0 || sys_transfer_max >= 500_000_000
-                            } else {
+                        TriggerKind::KolBuy { estimated_kol_spend, .. } => {
+                            if found_direct {
                                 *estimated_kol_spend >= 500_000_000 || sys_transfer_max >= 500_000_000
+                            } else {
+                                // Router/Jupiter WSOL buyback: accept if no non-tip SOL transfer (pure WSOL) OR transfer >= 0.5 SOL
+                                sys_transfer_max == 0 || sys_transfer_max >= 500_000_000
                             }
                         }
                         _ => false,

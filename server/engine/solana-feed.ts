@@ -214,6 +214,7 @@ export class SolanaLiveFeed {
   private ruggedCreators = new Set<string>();
   private liveCreators = new Map<string, string>();
   private knownLaunchCreators = new Map<string, { creator: string; createdAt: number }>();
+  private subscribedPaperCreators: string[] = [];
   private solUsd = 0;
   private solBalance = 0;
   private wsolBalance = 0;
@@ -443,6 +444,9 @@ export class SolanaLiveFeed {
       if (this.paper.size > 0) {
         ws.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: [...this.paper.keys()] }));
       }
+      if (this.subscribedPaperCreators.length > 0 && this.cp.engineStatus === 'SHADOW') {
+        ws.send(JSON.stringify({ method: 'subscribeAccountTrade', keys: this.subscribedPaperCreators }));
+      }
     });
 
     ws.on('message', (raw) => {
@@ -558,6 +562,24 @@ export class SolanaLiveFeed {
         if (this.knownLaunchCreators.size > 2000) {
           const oldest = this.knownLaunchCreators.keys().next().value;
           if (oldest) this.knownLaunchCreators.delete(oldest);
+        }
+        // Rolling 40-creator subscription in SHADOW mode so PumpPortal delivers creator buyback events for Paper Mode C.
+        if (
+          this.cp.engineStatus === 'SHADOW' &&
+          this.cp.configState().config.strategy.modes.creator_buyback &&
+          !this.watchedKolKeys.has(msg.traderPublicKey) &&
+          !this.subscribedPaperCreators.includes(msg.traderPublicKey)
+        ) {
+          this.subscribedPaperCreators.push(msg.traderPublicKey);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ method: 'subscribeAccountTrade', keys: [msg.traderPublicKey] }));
+          }
+          if (this.subscribedPaperCreators.length > 40) {
+            const evicted = this.subscribedPaperCreators.shift();
+            if (evicted && !this.watchedKolKeys.has(evicted) && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ method: 'unsubscribeAccountTrade', keys: [evicted] }));
+            }
+          }
         }
       }
       this.handleNewLaunch({

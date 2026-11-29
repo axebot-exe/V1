@@ -71,6 +71,9 @@ export class ControlPlane extends EventEmitter {
       db.insertConfig(1, seed?.config ?? structuredClone(DEFAULT_CONFIG), 'bootstrap', []);
       latest = db.latestConfig()!;
     }
+    if (typeof latest.config.strategy?.modes?.creator_buyback !== 'boolean') {
+      latest.config.strategy.modes.creator_buyback = true;
+    }
     this.cfg = { version: latest.version, config: latest.config, updatedAt: latest.createdAt };
     db.clearPendingRestart();
     if (db.listKols().length === 0) {

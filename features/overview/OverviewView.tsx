@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { Snowflake, Upload, X } from '@/components/icons';
 import { Skeleton, cx } from '@/components/ui';
-import { computePaperEquitySol, readPaperResetAt, usePaperBalance } from '@/lib/paper';
+import { computePaperEquitySol, usePaperBalance } from '@/lib/paper';
 import { kolLabel, portfolioUsd, useCommand, useTerminal } from '@/lib/store';
 import { fmtSol, fmtUsd, tone } from '@/lib/format';
 import type { FeedEvent } from '@/lib/types';
@@ -32,7 +32,7 @@ function Kpi({ label, href, extra, children, sub, first }: { label: string; href
 
 export function OverviewView() {
   const { state } = useTerminal();
-  const [paperStartSol] = usePaperBalance();
+  const [paperStartSol, , paperResetAt] = usePaperBalance();
   const { run, busy } = useCommand();
   const [tab, setTab] = useState<Tab>('positions');
   const [source, setSource] = useState<Source>('all');
@@ -111,12 +111,12 @@ export function OverviewView() {
   const pnlUsd = realizedUsd + unrealSol * px;
   // Paper equity as of the end of the selected date range (so Yesterday / custom ranges reflect that period's ending balance)
   const paperBalanceAtRangeEndSol = useMemo(() => {
-    if (rangeIncludesNow) return computePaperEquitySol(state, paperStartSol);
+    if (rangeIncludesNow) return computePaperEquitySol(state, paperStartSol, paperResetAt);
     const closedUpToEnd = state.closed
-      .filter((c) => c.id.startsWith('cl_paper_') && c.closedAt >= readPaperResetAt() && c.closedAt <= dateRange.end)
+      .filter((c) => c.id.startsWith('cl_paper_') && c.closedAt >= paperResetAt && c.closedAt <= dateRange.end)
       .reduce((a, c) => a + (c.proceedsSol - c.entrySol), 0);
     return Math.max(0, paperStartSol + closedUpToEnd);
-  }, [state, paperStartSol, dateRange.end, rangeIncludesNow]);
+  }, [state, paperStartSol, paperResetAt, dateRange.end, rangeIncludesNow]);
   const total = isShadow ? paperBalanceAtRangeEndSol * px : portfolioUsd(state);
   const won = closedP.filter((c) => c.proceedsSol > c.entrySol).length;
   const winRate = closedP.length ? (won / closedP.length) * 100 : null;
