@@ -435,10 +435,11 @@ fn is_valid_metadata_uri(uri: &str) -> bool {
         || u.starts_with("https://ipfs.io/")
         || u.starts_with("https://cf-ipfs.com/")
         || u.starts_with("https://arweave.net/")
+        || u.starts_with("https://gateway.irys.xyz/")
         || u.starts_with("https://gateway.pinata.cloud/")
         || u.starts_with("https://pump.mypinata.cloud/")
         || u.starts_with("https://metadata.rapidlaunch.io/")
-        || u.starts_with("https://")
+        || (u.starts_with("https://") && u.contains(".mypinata.cloud/"))
 }
 
 fn is_clean_symbol(symbol: &str) -> bool {
@@ -682,16 +683,37 @@ impl SignalDetector {
                 .map(|k| super::types::pubkey_to_bs58(&k))
                 .collect();
             let path = rugged_db_path();
+            let uniq = now_us();
             std::thread::spawn(move || {
                 let disk = RuggedDbDisk { creators, funders };
                 if let Ok(json) = serde_json::to_string(&disk) {
-                    let tmp = format!("{path}.tmp");
+                    let tmp = format!("{path}.{uniq}.tmp");
                     if std::fs::write(&tmp, json).is_ok() {
                         let _ = std::fs::rename(&tmp, &path);
                     }
                 }
             });
         }
+    }
+
+    /// Public zero-alloc hook called directly from ShredStream pre-filter for standalone SOL transfers >= 0.1 SOL.
+    #[inline]
+    pub fn record_funder_pair(&self, from: PubkeyBytes, to: PubkeyBytes) {
+        if from == to || from == [0u8; 32] || to == [0u8; 32] {
+            return;
+        }
+        if self.recent_funders.len() > 20_000 {
+            let evict: Vec<PubkeyBytes> = self
+                .recent_funders
+                .iter()
+                .take(2_000)
+                .map(|e| *e.key())
+                .collect();
+            for k in evict {
+                self.recent_funders.remove(&k);
+            }
+        }
+        self.recent_funders.entry(to).or_insert(from);
     }
 
     fn record_funder_if_transfer(&self, tx: &DecodedTx) {
@@ -702,22 +724,7 @@ impl SignalDetector {
                 if op == 2 {
                     let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap_or([0; 8]));
                     if lamports >= 100_000_000 {
-                        let from = ix.accounts[0];
-                        let to = ix.accounts[1];
-                        if from != to && from != [0u8; 32] && to != [0u8; 32] {
-                            if self.recent_funders.len() > 20_000 {
-                                let evict: Vec<PubkeyBytes> = self
-                                    .recent_funders
-                                    .iter()
-                                    .take(2_000)
-                                    .map(|e| *e.key())
-                                    .collect();
-                                for k in evict {
-                                    self.recent_funders.remove(&k);
-                                }
-                            }
-                            self.recent_funders.entry(to).or_insert(from);
-                        }
+                        self.record_funder_pair(ix.accounts[0], ix.accounts[1]);
                     }
                 }
             }
@@ -748,88 +755,97 @@ impl SignalDetector {
 
         let mut to_remove: Vec<PubkeyBytes> = Vec::new();
         let mut to_block_creator: Vec<PubkeyBytes> = Vec::new();
+        let mut direct_handled_mints: HashSet<PubkeyBytes> = HashSet::new();
 
-        for ix in &tx.instructions {
-            // Check Pump.fun direct buys touching a pending launch mint
-            if let Some(buy) = parse_buy_ix(ix) {
-                if buy.venue == Venue::PumpFun && self.pending_launches.contains_key(&buy.mint) {
-                    let mut fire_launch: Option<PendingLaunch> = None;
-                    if let Some(mut entry) = self.pending_launches.get_mut(&buy.mint) {
-                        if detected_at_us.saturating_sub(entry.created_at_us) > TRACK_B_TTL_US {
-                            to_remove.push(buy.mint);
-                        } else if signer != entry.creator {
-                            let spend = buy.estimated_spend.min(10_000_000_000);
-                            entry.est_real_sol_lamports = entry.est_real_sol_lamports.saturating_add(spend);
-                            if tx.slot <= entry.create_slot.saturating_add(1) {
-                                // Gate 2: Same-slot / +1 cabal bundle tracking
-                                entry.same_slot_buyers.insert(signer);
-                                entry.same_slot_spend_lamports =
-                                    entry.same_slot_spend_lamports.saturating_add(spend);
-                                if entry.same_slot_buyers.len() >= TRACK_B_MAX_SAME_SLOT_BUYERS
-                                    || entry.same_slot_spend_lamports > TRACK_B_MAX_SAME_SLOT_SPEND
-                                {
-                                    debug!(
-                                        symbol = %entry.symbol,
-                                        same_slot_buyers = entry.same_slot_buyers.len(),
-                                        same_slot_spend = entry.same_slot_spend_lamports,
-                                        "Track B Gate 2 REJECTED cabal bundle launch"
-                                    );
-                                    to_remove.push(buy.mint);
-                                }
-                            } else if !entry.same_slot_buyers.contains(&signer) {
-                                // Gate 5: Post-bundle organic buyer velocity
-                                entry.organic_buyers.insert(signer);
-                                entry.organic_net_inflow_lamports = entry
-                                    .organic_net_inflow_lamports
-                                    .saturating_add(spend as i64);
-                                if entry.organic_buyers.len() >= TRACK_B_MIN_ORGANIC_BUYERS
-                                    && entry.organic_net_inflow_lamports >= TRACK_B_MIN_ORGANIC_NET_SOL
-                                    && entry.est_real_sol_lamports <= TRACK_B_MAX_REAL_SOL
-                                {
-                                    fire_launch = Some(entry.clone());
-                                    to_remove.push(buy.mint);
-                                } else if entry.est_real_sol_lamports > TRACK_B_MAX_REAL_SOL {
-                                    to_remove.push(buy.mint);
-                                }
-                            }
+        // Helper closure to record a buy (direct or router-wrapped) on a pending launch.
+        let apply_pending_buy = |mint: PubkeyBytes, spend_raw: u64, to_remove: &mut Vec<PubkeyBytes>, out: &mut Vec<TriggerEvent>| {
+            let mut fire_launch: Option<PendingLaunch> = None;
+            if let Some(mut entry) = self.pending_launches.get_mut(&mint) {
+                if detected_at_us.saturating_sub(entry.created_at_us) > TRACK_B_TTL_US {
+                    to_remove.push(mint);
+                } else if signer != entry.creator {
+                    let spend = spend_raw.min(10_000_000_000);
+                    entry.est_real_sol_lamports = entry.est_real_sol_lamports.saturating_add(spend);
+                    if tx.slot <= entry.create_slot.saturating_add(1) {
+                        // Gate 2: Same-slot / +1 cabal bundle tracking
+                        entry.same_slot_buyers.insert(signer);
+                        entry.same_slot_spend_lamports =
+                            entry.same_slot_spend_lamports.saturating_add(spend);
+                        if entry.same_slot_buyers.len() >= TRACK_B_MAX_SAME_SLOT_BUYERS
+                            || entry.same_slot_spend_lamports > TRACK_B_MAX_SAME_SLOT_SPEND
+                        {
+                            debug!(
+                                symbol = %entry.symbol,
+                                same_slot_buyers = entry.same_slot_buyers.len(),
+                                same_slot_spend = entry.same_slot_spend_lamports,
+                                "Track B Gate 2 REJECTED cabal bundle launch"
+                            );
+                            to_remove.push(mint);
+                        }
+                    } else if !entry.same_slot_buyers.contains(&signer) {
+                        // Gate 5: Post-bundle organic buyer velocity
+                        entry.organic_buyers.insert(signer);
+                        entry.organic_net_inflow_lamports = entry
+                            .organic_net_inflow_lamports
+                            .saturating_add(spend as i64);
+                        if entry.organic_buyers.len() >= TRACK_B_MIN_ORGANIC_BUYERS
+                            && entry.organic_net_inflow_lamports >= TRACK_B_MIN_ORGANIC_NET_SOL
+                            && entry.est_real_sol_lamports <= TRACK_B_MAX_REAL_SOL
+                        {
+                            fire_launch = Some(entry.clone());
+                            to_remove.push(mint);
+                        } else if entry.est_real_sol_lamports > TRACK_B_MAX_REAL_SOL {
+                            to_remove.push(mint);
                         }
                     }
-                    if let Some(p) = fire_launch {
-                        info!(
-                            slot = tx.slot,
-                            create_slot = p.create_slot,
-                            symbol = %p.symbol,
-                            organic_buyers = p.organic_buyers.len(),
-                            organic_net_sol = format!("{:.2}", p.organic_net_inflow_lamports as f64 / 1e9),
-                            est_real_sol = format!("{:.2}", p.est_real_sol_lamports as f64 / 1e9),
-                            "Track B VELOCITY GATE PASSED -> firing filtered Pump.fun launch buy!"
-                        );
-                        let opportunity_key = compute_opportunity_key(&p.mint, tx.slot, p.strategy_id);
-                        out.push(TriggerEvent {
-                            opportunity_key,
-                            strategy_id: p.strategy_id,
-                            trigger_slot: tx.slot,
-                            detected_at_us,
-                            venue: p.venue,
-                            mint: p.mint,
-                            quote_mint: p.quote_mint,
-                            pool_pda: p.pool_pda,
-                            dex_accounts: p.dex_accounts,
-                            kind: TriggerKind::ZeroBlockLaunch {
-                                creator: p.creator,
-                                dev_buy_lamports: filter.default_buy_lamports,
-                                initial_dev_buy_lamports: p.dev_buy_lamports,
-                                name: p.name,
-                                symbol: p.symbol,
-                                uri: p.uri,
-                            },
-                        });
-                    }
+                }
+            }
+            if let Some(p) = fire_launch {
+                info!(
+                    slot = tx.slot,
+                    create_slot = p.create_slot,
+                    symbol = %p.symbol,
+                    organic_buyers = p.organic_buyers.len(),
+                    organic_net_sol = format!("{:.2}", p.organic_net_inflow_lamports as f64 / 1e9),
+                    est_real_sol = format!("{:.2}", p.est_real_sol_lamports as f64 / 1e9),
+                    "Track B VELOCITY GATE PASSED -> firing filtered Pump.fun launch buy!"
+                );
+                let opportunity_key = compute_opportunity_key(&p.mint, tx.slot, p.strategy_id);
+                out.push(TriggerEvent {
+                    opportunity_key,
+                    strategy_id: p.strategy_id,
+                    trigger_slot: tx.slot,
+                    detected_at_us,
+                    venue: p.venue,
+                    mint: p.mint,
+                    quote_mint: p.quote_mint,
+                    pool_pda: p.pool_pda,
+                    dex_accounts: p.dex_accounts,
+                    kind: TriggerKind::ZeroBlockLaunch {
+                        creator: p.creator,
+                        dev_buy_lamports: filter.default_buy_lamports,
+                        // CRITICAL: pass current est_real_sol_lamports so landers.rs computes accurate
+                        // min_tokens_out for the post-velocity curve (prevents Real-SOL Custom(6002) reverts!).
+                        initial_dev_buy_lamports: p.est_real_sol_lamports,
+                        name: p.name,
+                        symbol: p.symbol,
+                        uri: p.uri,
+                    },
+                });
+            }
+        };
+
+        for ix in &tx.instructions {
+            // 1. Direct Pump.fun buys touching a pending launch mint
+            if let Some(buy) = parse_buy_ix(ix) {
+                if buy.venue == Venue::PumpFun && self.pending_launches.contains_key(&buy.mint) {
+                    direct_handled_mints.insert(buy.mint);
+                    apply_pending_buy(buy.mint, buy.estimated_spend, &mut to_remove, out);
                     continue;
                 }
             }
 
-            // Check Pump.fun sells touching a pending launch mint (dev dump = immediate reject & block!)
+            // 2. Direct Pump.fun sells (classic + V2/V3 where accounts[2] == WSOL_MINT and accounts[1] == mint)
             if ix.program_id == PUMPFUN_PROGRAM_ID
                 && ix.data.len() >= 8
                 && matches!(
@@ -837,8 +853,14 @@ impl SignalDetector {
                     d if d == DISC_SELL || d == DISC_SELL_V2 || d == DISC_SELL_V3
                 )
             {
-                if let Some(&mint) = ix.accounts.get(2) {
+                let mint_opt = if ix.accounts.get(2) == Some(&WSOL_MINT) {
+                    ix.accounts.get(1).copied()
+                } else {
+                    ix.accounts.get(2).copied()
+                };
+                if let Some(mint) = mint_opt {
                     if let Some(mut entry) = self.pending_launches.get_mut(&mint) {
+                        direct_handled_mints.insert(mint);
                         if signer == entry.creator {
                             debug!(
                                 symbol = %entry.symbol,
@@ -847,7 +869,6 @@ impl SignalDetector {
                             to_block_creator.push(entry.creator);
                             to_remove.push(mint);
                         } else {
-                            // Non-dev sell: deduct min_sol_output (or conservative 0.25 SOL) from net organic inflow
                             let min_sol_out = ix
                                 .data
                                 .get(16..24)
@@ -863,6 +884,70 @@ impl SignalDetector {
                                 entry.est_real_sol_lamports.saturating_sub(min_sol_out);
                         }
                     }
+                }
+            }
+        }
+
+        // 3. Router-wrapped buys & sells (Axiom/Photon/Trojan/Bloom/Padre) touching a pending launch mint
+        let has_close_account = tx.instructions.iter().any(|ix| {
+            (ix.program_id == crate::executor::SPL_TOKEN_PROGRAM_ID
+                || ix.program_id == crate::executor::TOKEN_2022_PROGRAM_ID)
+                && ix.data.len() == 1
+                && ix.data[0] == 9
+        });
+        let router_est_spend = tx
+            .instructions
+            .iter()
+            .filter_map(|ix| {
+                if ix.program_id == [0u8; 32] && ix.data.len() == 12 {
+                    let op = u32::from_le_bytes(ix.data[0..4].try_into().ok()?);
+                    if op == 2 {
+                        let lam = u64::from_le_bytes(ix.data[4..12].try_into().ok()?);
+                        if lam > 50_000_000 {
+                            return Some(lam);
+                        }
+                    }
+                }
+                None
+            })
+            .max()
+            .unwrap_or(250_000_000);
+
+        for ix in &tx.instructions {
+            if ix.program_id == PUMPFUN_PROGRAM_ID || !ix.accounts.contains(&PUMPFUN_PROGRAM_ID) {
+                continue;
+            }
+            for &acc in &ix.accounts {
+                if direct_handled_mints.contains(&acc) || !self.pending_launches.contains_key(&acc) {
+                    continue;
+                }
+                direct_handled_mints.insert(acc);
+                let is_creator = self
+                    .pending_launches
+                    .get(&acc)
+                    .map(|e| e.creator == signer)
+                    .unwrap_or(false);
+                if is_creator {
+                    if let Some(entry) = self.pending_launches.get(&acc) {
+                        if tx.slot > entry.create_slot {
+                            debug!(
+                                symbol = %entry.symbol,
+                                "Track B REJECTED: creator router sell during velocity window -> blocking creator + funder"
+                            );
+                            to_block_creator.push(entry.creator);
+                            to_remove.push(acc);
+                        }
+                    }
+                } else if has_close_account {
+                    if let Some(mut entry) = self.pending_launches.get_mut(&acc) {
+                        entry.organic_net_inflow_lamports = entry
+                            .organic_net_inflow_lamports
+                            .saturating_sub(250_000_000);
+                        entry.est_real_sol_lamports =
+                            entry.est_real_sol_lamports.saturating_sub(250_000_000);
+                    }
+                } else {
+                    apply_pending_buy(acc, router_est_spend, &mut to_remove, out);
                 }
             }
         }
@@ -1655,7 +1740,7 @@ mod tests {
         create_data.extend_from_slice(&DISC_PUMPFUN_CREATE_V2);
         encode_borsh_str(&mut create_data, "Orca Fin");
         encode_borsh_str(&mut create_data, "ORCA");
-        encode_borsh_str(&mut create_data, "https://meta.example/orca.json");
+        encode_borsh_str(&mut create_data, "https://ipfs.io/ipfs/QmOrca");
 
         let mut dev_buy_data = Vec::new();
         dev_buy_data.extend_from_slice(&DISC_PUMPFUN_BUY_EXACT_QUOTE_V3);
@@ -1681,13 +1766,38 @@ mod tests {
             ],
         };
 
+        // Track B: non-allowlisted SOL CreateV2 enters pending_launches (does NOT blind-fire at Slot +0).
         let events = detector.inspect_tx(&tx);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].strategy_id, StrategyId::PumpFunCreateV2Snipe);
-        match &events[0].kind {
-            TriggerKind::ZeroBlockLaunch { symbol, dev_buy_lamports, .. } => {
+        assert!(events.is_empty(), "non-allowlisted SOL launch should enter Track B pending map");
+        assert!(detector.is_pending_launch_mint(&mint));
+
+        // 5 organic buyers at slot + 2 totaling >= 3.0 SOL should trigger Track B velocity fire.
+        let mut fired = Vec::new();
+        for i in 1u8..=5u8 {
+            let mut bdata = Vec::new();
+            bdata.extend_from_slice(&DISC_PUMPFUN_BUY_EXACT_QUOTE_V3);
+            bdata.extend_from_slice(&700_000_000u64.to_le_bytes()); // 0.7 SOL each -> 3.5 SOL total
+            bdata.extend_from_slice(&1u64.to_le_bytes());
+            let btx = DecodedTx {
+                slot: 383_001_001 + i as u64,
+                received_at_us: 0,
+                signature: [i; 64],
+                signers: vec![[0xA0 + i; 32]],
+                instructions: vec![DecodedInstruction {
+                    program_id: PUMPFUN_PROGRAM_ID,
+                    accounts: vec![[0; 32], [0; 32], mint, curve, [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], [0; 32], [0; 32]],
+                    data: bdata,
+                }],
+            };
+            fired.extend(detector.inspect_tx(&btx));
+        }
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].strategy_id, StrategyId::PumpFunCreateV2Snipe);
+        match &fired[0].kind {
+            TriggerKind::ZeroBlockLaunch { symbol, dev_buy_lamports, initial_dev_buy_lamports, .. } => {
                 assert_eq!(symbol, "ORCA");
                 assert_eq!(*dev_buy_lamports, 50_000_000);
+                assert_eq!(*initial_dev_buy_lamports, 5_000_000_000); // 1.5 dev + 3.5 organic
             }
             _ => panic!("expected ZeroBlockLaunch"),
         }
@@ -1696,16 +1806,22 @@ mod tests {
         let mut tx_clone = tx.clone();
         tx_clone.signers = vec![[0x77; 32]];
         tx_clone.instructions[0].accounts[7] = [0x77; 32];
-        assert!(detector.inspect_tx(&tx_clone).is_empty(), "duplicate symbol clone should be blocked");
+        let mint2 = [0x45; 32];
+        tx_clone.instructions[0].accounts[0] = mint2;
+        assert!(detector.inspect_tx(&tx_clone).is_empty());
+        assert!(!detector.is_pending_launch_mint(&mint2), "duplicate symbol clone should be blocked");
 
         // Serial deployer launching a different symbol within 60 min must be blocked.
         let mut create_data2 = Vec::new();
         create_data2.extend_from_slice(&DISC_PUMPFUN_CREATE_V2);
         encode_borsh_str(&mut create_data2, "Second Coin");
         encode_borsh_str(&mut create_data2, "SEC");
-        encode_borsh_str(&mut create_data2, "https://meta.example/sec.json");
+        encode_borsh_str(&mut create_data2, "https://ipfs.io/ipfs/QmSec");
         let mut tx_serial = tx.clone();
+        let mint3 = [0x46; 32];
+        tx_serial.instructions[0].accounts[0] = mint3;
         tx_serial.instructions[0].data = create_data2;
-        assert!(detector.inspect_tx(&tx_serial).is_empty(), "serial deployer should be blocked");
+        assert!(detector.inspect_tx(&tx_serial).is_empty());
+        assert!(!detector.is_pending_launch_mint(&mint3), "serial deployer should be blocked");
     }
 }

@@ -511,10 +511,11 @@ impl ShredStreamIngestor {
                 .read()
                 .ok()
                 .and_then(|g| g.as_ref().map(|(e, _)| e.clone()));
-            let (txs, total_in_batch) = decode_bincode_entries_filtered(
+            let (txs, total_in_batch) = decode_bincode_entries_filtered_with_transfers(
                 batch.slot,
                 now_us,
                 &batch.entries,
+                |from, to| self.detector.record_funder_pair(from, to),
                 |key, is_signer| {
                     // 1. Enabled KOL signer OR Mode C known creator/fee-sweeper (only when Mode C is enabled)
                     if is_signer
@@ -633,6 +634,20 @@ pub fn decode_bincode_entries_filtered<F>(
 where
     F: Fn(&PubkeyBytes, bool) -> bool,
 {
+    decode_bincode_entries_filtered_with_transfers(slot, received_at_us, bytes, |_, _| {}, keep_key)
+}
+
+pub fn decode_bincode_entries_filtered_with_transfers<T, F>(
+    slot: u64,
+    received_at_us: u64,
+    bytes: &[u8],
+    on_transfer: T,
+    keep_key: F,
+) -> (Vec<DecodedTx>, usize)
+where
+    T: Fn(PubkeyBytes, PubkeyBytes),
+    F: Fn(&PubkeyBytes, bool) -> bool,
+{
     let entries = match wincode::deserialize::<solana_entry::block_component::BlockComponent>(bytes) {
         Ok(solana_entry::block_component::BlockComponent::EntryBatch(e)) => e,
         _ => match wincode::deserialize::<Vec<solana_entry::entry::Entry>>(bytes) {
@@ -668,6 +683,27 @@ where
                 }
             }
             if !keep {
+                // Zero-alloc (~5ns) capture of standalone SystemProgram::Transfer >= 0.1 SOL for 1-hop rugger funder tracking.
+                for ix in msg.instructions() {
+                    if ix.data.len() == 12
+                        && ix.data[0..4] == [2, 0, 0, 0]
+                        && ix.accounts.len() >= 2
+                        && static_keys
+                            .get(ix.program_id_index as usize)
+                            .map(|p| p.to_bytes())
+                            == Some([0u8; 32])
+                    {
+                        let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap_or([0; 8]));
+                        if lamports >= 100_000_000 {
+                            if let (Some(from), Some(to)) = (
+                                static_keys.get(ix.accounts[0] as usize),
+                                static_keys.get(ix.accounts[1] as usize),
+                            ) {
+                                on_transfer(from.to_bytes(), to.to_bytes());
+                            }
+                        }
+                    }
+                }
                 // Also capture PumpSwap creator-fee sweeps (`collect_coin_creator_fee`) even after restarts (~10ns check).
                 let is_pumpswap_fee_sweep = msg.instructions().iter().any(|ix| {
                     ix.data.len() >= 8
