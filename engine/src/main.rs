@@ -370,9 +370,33 @@ fn apply_bridge_launch_filter(cmd: &Value, detector: &SignalDetector) {
     if let Some(sol) = cfg.pointer("/strategy/default_buy_sol").and_then(|v| v.as_f64()) {
         filter.default_buy_lamports = (sol.clamp(0.01, 50.0) * 1_000_000_000.0) as u64;
     }
+    let generic_en = cfg
+        .pointer("/strategy/modes/generic_quote_snipe")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if generic_en {
+        let mut allowed = vec![WSOL_MINT];
+        if let Some(arr) = cfg.pointer("/strategy/generic_quote_mints").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if let Ok(pk) = pubkey_from_bs58(s.trim()) {
+                        if !allowed.contains(&pk) {
+                            allowed.push(pk);
+                        }
+                    }
+                }
+            }
+        }
+        filter.allowed_quote_mints = allowed;
+    } else {
+        filter.allowed_quote_mints = vec![WSOL_MINT];
+    }
     info!(
         enabled = filter.enabled,
         creator_buyback = filter.creator_buyback_enabled,
+        generic_quote_snipe = generic_en,
+        allowed_quotes = filter.allowed_quote_mints.len(),
+        min_dev_buy_lamports = filter.min_dev_buy_lamports,
         default_buy_lamports = filter.default_buy_lamports,
         "Hot-reloaded LaunchFilterConfig for LocalShred from bridge"
     );

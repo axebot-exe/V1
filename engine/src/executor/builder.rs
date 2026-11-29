@@ -459,7 +459,9 @@ impl TxBuilder {
         });
 
         // ix 5: (Optional for BONK / non-SOL pools) MeteoraDLMM::SwapExactOut2 for JIT quote funding
-        let is_generic_quote = trigger.quote_mint != WSOL_MINT;
+        // In direct_native_dex mode (Option A), non-SOL quote pools execute in 1 hop directly from
+        // the hot wallet's pre-funded quote ATA (USDC / BONK / pumpCm / SPCXxc / NVDAVu) with 0 deploy cost.
+        let is_generic_quote = trigger.quote_mint != WSOL_MINT && !direct_native_dex;
         let (buy_size, max_curve, kol_watched, kol_threshold, kol_is_spl) = match &trigger.kind {
             TriggerKind::KolBuy {
                 watched_balance_account,
@@ -599,7 +601,8 @@ impl TxBuilder {
                 Venue::PumpSwap => self.programs.pumpswap_program,
                 Venue::RaydiumLaunchLab | Venue::RaydiumCpmm => self.programs.launchlab_program,
             };
-            let wsol_ata = if trigger.venue == Venue::PumpSwap {
+            let is_non_sol_quote = trigger.quote_mint != WSOL_MINT;
+            let (quote_ata, should_unwrap_wsol) = if trigger.venue == Venue::PumpSwap && !is_non_sol_quote {
                 let ata = derive_associated_token_account(&p.hot_wallet, &WSOL_MINT, &SPL_TOKEN_PROGRAM_ID);
                 // 1. CreateIdempotent WSOL ATA
                 ixs.push(InstructionSpec {
@@ -638,9 +641,19 @@ impl TxBuilder {
                     ],
                     data: vec![17u8],
                 });
-                Some(ata)
+                (Some(ata), true)
+            } else if is_non_sol_quote {
+                // Option A: 1-hop buy directly from pre-funded non-SOL quote ATA (USDC / BONK / pumpCm / SPCXxc / NVDAVu).
+                let quote_prog = trigger
+                    .dex_accounts
+                    .get(12)
+                    .copied()
+                    .filter(|k| *k == TOKEN_2022_PROGRAM_ID || *k == SPL_TOKEN_PROGRAM_ID)
+                    .unwrap_or(SPL_TOKEN_PROGRAM_ID);
+                let ata = derive_associated_token_account(&p.hot_wallet, &trigger.quote_mint, &quote_prog);
+                (Some(ata), false)
             } else {
-                None
+                (None, false)
             };
             let mut buy_data = Vec::with_capacity(24);
             if trigger.venue == Venue::PumpFun {
@@ -663,7 +676,7 @@ impl TxBuilder {
                 &trigger.dex_accounts,
                 p.hot_wallet,
                 ephemeral_ata,
-                wsol_ata,
+                quote_ata,
                 token_program,
             );
             let native_accs = if cpi_accs.is_empty() {
@@ -681,8 +694,8 @@ impl TxBuilder {
                 accounts: native_accs,
                 data: buy_data,
             });
-            // Unwrap any unused WSOL headroom + reclaim rent back to hot_wallet atomically
-            if let Some(ata) = wsol_ata {
+            // Unwrap any unused WSOL headroom + reclaim rent back to hot_wallet atomically (never close non-SOL quote ATAs!)
+            if let Some(ata) = quote_ata.filter(|_| should_unwrap_wsol) {
                 ixs.push(InstructionSpec {
                     label: "close_wsol_ata_unwrap",
                     program_id: SPL_TOKEN_PROGRAM_ID,

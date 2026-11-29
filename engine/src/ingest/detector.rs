@@ -1123,7 +1123,7 @@ impl SignalDetector {
         if launch.is_mayhem {
             return false;
         }
-        let effective_min = filter.min_dev_buy_lamports.max(500_000_000);
+        let effective_min = filter.min_dev_buy_lamports;
         let effective_max = filter.max_dev_buy_lamports;
         if dev_buy < effective_min || dev_buy > effective_max {
             return false;

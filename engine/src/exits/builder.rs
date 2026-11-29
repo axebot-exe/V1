@@ -81,27 +81,33 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
         // Pump.fun 2026 sell account layout: swap creator_vault(8) & token_program(9),
         // and strip buy-only global/user volume accumulators [12..14] so fee_config & fee_program sit at [12..14].
         let mut native_accs = p.cpi_accounts.clone();
-        let wsol_ata = if p.venue == Venue::PumpSwap {
-            let ata = derive_associated_token_account(&p.hot_wallet, &WSOL_MINT, &SPL_TOKEN_PROGRAM_ID);
+        let (sell_quote_ata, unwrap_wsol_after_sell) = if p.venue == Venue::PumpSwap {
+            let quote_mint = native_accs.get(4).map(|a| a.pubkey).unwrap_or(WSOL_MINT);
+            let quote_prog = native_accs
+                .get(12)
+                .map(|a| a.pubkey)
+                .filter(|k| *k == TOKEN_2022_PROGRAM_ID || *k == SPL_TOKEN_PROGRAM_ID)
+                .unwrap_or(SPL_TOKEN_PROGRAM_ID);
+            let ata = derive_associated_token_account(&p.hot_wallet, &quote_mint, &quote_prog);
             ixs.push(InstructionSpec {
-                label: "create_wsol_ata_for_sell",
+                label: "create_quote_ata_for_sell",
                 program_id: ASSOCIATED_TOKEN_PROGRAM_ID,
                 accounts: vec![
                     AccountMetaSpec { pubkey: p.hot_wallet, is_signer: true, is_writable: true },
                     AccountMetaSpec { pubkey: ata, is_signer: false, is_writable: true },
                     AccountMetaSpec { pubkey: p.hot_wallet, is_signer: false, is_writable: false },
-                    AccountMetaSpec { pubkey: WSOL_MINT, is_signer: false, is_writable: false },
+                    AccountMetaSpec { pubkey: quote_mint, is_signer: false, is_writable: false },
                     AccountMetaSpec { pubkey: SYSTEM_PROGRAM_ID, is_signer: false, is_writable: false },
-                    AccountMetaSpec { pubkey: SPL_TOKEN_PROGRAM_ID, is_signer: false, is_writable: false },
+                    AccountMetaSpec { pubkey: quote_prog, is_signer: false, is_writable: false },
                 ],
                 data: vec![1u8],
             });
             if native_accs.len() > 6 {
                 native_accs[6] = AccountMetaSpec { pubkey: ata, is_signer: false, is_writable: true };
             }
-            Some(ata)
+            (Some(ata), quote_mint == WSOL_MINT)
         } else {
-            None
+            (None, false)
         };
         if p.venue == Venue::PumpFun && native_accs.len() >= 10 {
             native_accs.swap(8, 9);
@@ -115,8 +121,8 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
             accounts: native_accs,
             data: native_data,
         });
-        if let Some(ata) = wsol_ata {
-            // Unwrap WSOL proceeds back into native SOL in the hot wallet atomically
+        if let Some(ata) = sell_quote_ata.filter(|_| unwrap_wsol_after_sell) {
+            // Unwrap WSOL proceeds back into native SOL in the hot wallet atomically (non-SOL quote proceeds stay in quote ATA)
             ixs.push(InstructionSpec {
                 label: "close_wsol_ata_unwrap_sell",
                 program_id: SPL_TOKEN_PROGRAM_ID,
