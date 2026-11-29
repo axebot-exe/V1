@@ -276,7 +276,7 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
       severity: 'warn',
       category: 'KOL Engine',
       impactScore: 9,
-      title: 'KOL Backrun has 0 live fills so far (vs +0.506 SOL/trade in Paper)',
+      title: `KOL Backrun has 0 live fills so far${paperAll.kolTrades > 0 ? ` (Paper: ${paperAll.kolNetSol >= 0 ? '+' : ''}${(paperAll.kolNetSol / paperAll.kolTrades).toFixed(3)} SOL/trade)` : ''}`,
       evidence: `Paper KOLs netted ${paperAll.kolNetSol >= 0 ? '+' : ''}${paperAll.kolNetSol} SOL across ${paperAll.kolTrades} trades, while Live has 0 KOL fills across ${kolAudit.length} enabled wallets.`,
       action: 'Verify enabled KOLs are actively trading on Pump.fun/PumpSwap/FlashX during your active hours and add 3–5 active EU/Asia wallets.',
     });
@@ -332,7 +332,7 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
     `Status: ${snap.engine?.status ?? 'UNKNOWN'} | Config v${cfgState.version} | Wallet: ${walletSol.toFixed(4)} SOL | Open: ${(snap.positions ?? []).length}`,
     `Live All (${liveAll.trades}): WR=${liveAll.winRatePct}% | Net=${liveAll.netSol >= 0 ? '+' : ''}${liveAll.netSol} SOL | AvgWin=+${liveAll.avgWinPct}% | AvgLoss=${liveAll.avgLossPct}% | PF=${liveAll.profitFactor}`,
     `Live Last 20 (${liveRecent20.trades}): WR=${liveRecent20.winRatePct}% | Net=${liveRecent20.netSol >= 0 ? '+' : ''}${liveRecent20.netSol} SOL`,
-    `Paper All (${paperAll.trades}): WR=${paperAll.winRatePct}% | Net=+${paperAll.netSol} SOL (Launch=${paperAll.launchNetSol >= 0 ? '+' : ''}${paperAll.launchNetSol}, KOL=+${paperAll.kolNetSol})`,
+    `Paper All (${paperAll.trades}): WR=${paperAll.winRatePct}% | Net=${paperAll.netSol >= 0 ? '+' : ''}${paperAll.netSol} SOL (Launch=${paperAll.launchNetSol >= 0 ? '+' : ''}${paperAll.launchNetSol}, KOL=${paperAll.kolNetSol >= 0 ? '+' : ''}${paperAll.kolNetSol})`,
     `Slot+0 Execution: +0=${slotDistribution.slot0}, +1=${slotDistribution.slot1}, +2+=${slotDistribution.slot2Plus} | Tip Drag=${roundTripDragPct}% | Slippage=${cfg.strategy.slippage_bps}bps`,
     ``,
     `TOP RECOMMENDATIONS:`,

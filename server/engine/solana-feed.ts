@@ -404,7 +404,7 @@ export class SolanaLiveFeed {
 
   private onSlot(slot: number) {
     const now = Date.now();
-    const delta = this.lastSlotAt ? Math.max(5, Math.min(400, now - this.lastSlotAt)) : 18;
+    // shredLatencyMs is only reported by the Rust LocalShred engine; RPC slotSubscribe cannot measure it.
     this.lastSlot = slot;
     this.lastSlotAt = now;
     const nonces = this.cp.configState().config.wallets.nonce_accounts.length;
@@ -413,8 +413,8 @@ export class SolanaLiveFeed {
       ts: now,
       chain: {
         slot,
-        shredLatencyMs: delta,
-        nonces: { ready: nonces, total: nonces },
+        shredLatencyMs: 0,
+        nonces: { ready: 0, total: nonces },
         ring: { used: 0, size: 64 },
       },
       balances: {
@@ -1839,7 +1839,7 @@ export class SolanaLiveFeed {
       chain: {
         slot: this.lastSlot,
         shredLatencyMs: 0,
-        nonces: { ready: nonces, total: nonces },
+        nonces: { ready: 0, total: nonces },
         ring: { used: 0, size: 64 },
       },
       balances: {

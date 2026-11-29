@@ -520,10 +520,14 @@ export function BottomBar() {
         {loading ? <Skeleton className="h-3.5 w-80" /> : <>
           <span className={item}><b className="font-semibold text-fg">SOL</b><span className="tabular-nums">{state.balances.solUsd > 0 ? fmtUsd(state.balances.solUsd) : '—'}</span></span>
           <span className={item}><span className="text-muted">Slot</span><span className="num text-fg">{fmtSlot(c.slot)}</span></span>
-          <Link href="/settings#network" className={cx(item, 'hover:text-fg')} title="Shred-to-detection latency — click to configure Network"><span className="text-muted">ShredStream</span><span className={cx('num', latTone)}>{hasSlot ? `${lat} ms` : '—'}</span></Link>
+          {hasSlot && lat > 0 && (
+            <Link href="/settings#network" className={cx(item, 'hover:text-fg')} title="Shred-to-detection latency — click to configure Network"><span className="text-muted">ShredStream</span><span className={cx('num', latTone)}>{lat} ms</span></Link>
+          )}
           <Link href="/settings#wallets" className={cx(item, 'hover:text-fg')} title="Durable nonce pool ready / total — click to manage Nonces"><span className="text-muted">Nonces</span><span className={cx('num', nonceTone)}>{c.nonces.ready}/{c.nonces.total}</span></Link>
-          <span className={item} title="Dedupe ring buffer entries in use"><span className="text-muted">Ring buffer</span><span className="num text-fg">{c.ring.used}/{c.ring.size}</span>
-            <span aria-hidden className="h-1 w-10 overflow-hidden rounded bg-line2"><span className={cx('block h-full', ringPct > 90 ? 'bg-amber-400' : 'bg-accent')} style={{ width: `${ringPct}%` }} /></span></span>
+          {c.ring.used > 0 && (
+            <span className={item} title="Dedupe ring buffer entries in use"><span className="text-muted">Ring buffer</span><span className="num text-fg">{c.ring.used}/{c.ring.size}</span>
+              <span aria-hidden className="h-1 w-10 overflow-hidden rounded bg-line2"><span className={cx('block h-full', ringPct > 90 ? 'bg-amber-400' : 'bg-accent')} style={{ width: `${ringPct}%` }} /></span></span>
+          )}
         </>}
       </div>
       <Link href="/diagnostics" className="flex shrink-0 items-center gap-3 hover:opacity-85" title="Open system diagnostics">

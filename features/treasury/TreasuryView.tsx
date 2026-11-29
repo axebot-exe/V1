@@ -86,7 +86,7 @@ export function TreasuryView() {
         </Card>
 
         <div className="grid content-start gap-4">
-          <Card>
+          {state.inventory.length > 0 && <Card>
             <CardHeader title="Quote-asset inventory" meta={<span>SPL and Token-2022 holdings used as non-SOL quote assets</span>}
               actions={<Segmented<Prog> label="Token program" value={prog} onChange={setProg} options={[{ value: 'all', label: 'All' }, { value: 'SPL', label: 'SPL' }, { value: 'Token-2022', label: 'Token-2022' }]} />} />
             {loading ? <TableSkeleton rows={5} cols={4} /> : inv.length === 0 ? (
@@ -111,7 +111,7 @@ export function TreasuryView() {
                 </table>
               </div>
             )}
-          </Card>
+          </Card>}
 
           <Card>
             <CardHeader title={<span className="flex items-center gap-2"><Recycle className="size-4 text-muted" aria-hidden />Rent reclaim</span>} meta={<span>Seeded token accounts are closed after full exits to recover rent.</span>} />
@@ -119,7 +119,7 @@ export function TreasuryView() {
               {([
                 ['Accounts closed', fmtInt(state.rent.accountsClosed), undefined],
                 ['SOL reclaimed', fmtSol(state.rent.reclaimedSol, 4), undefined],
-                ['Open seeded', fmtInt(state.positions.length), '/?tab=positions'],
+                ['Open seeded', fmtInt(state.positions.filter((p) => !p.id.startsWith('paper_')).length), '/?tab=positions'],
                 ['Per account', fmtSol(state.rent.rentPerAccountSol, 6), undefined],
               ] as const).map(([l, v, href]) => (
                 <div key={l} className="bg-panel px-4 py-3">

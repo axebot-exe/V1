@@ -199,7 +199,7 @@ export function DiagnosticsView() {
       <div className="grid gap-4 xl:grid-cols-2">
         {/* Config validation issues + secrets */}
         <Card>
-          <CardHeader title="Config & secrets readiness" meta={<span>Live Step 2 schema validation & write-only secret store</span>} />
+          <CardHeader title="Config & secrets readiness" meta={<span>Live schema validation & write-only secret store</span>} />
           <div className="space-y-4 p-5 text-sm">
             {configValidation && configValidation.length > 0 ? (
               <div>

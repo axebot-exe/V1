@@ -113,7 +113,7 @@ export function ExecutionView() {
         )}
       </Card>
 
-      <Card>
+      {aggTotal > 0 && <Card>
         <CardHeader title="Revert breakdown" meta={<span>Across the last {state.feed.length} feed events. Reverted txs pay base fee only; tips sit at the end of the tx.</span>}
           actions={
             <Link href="/?tab=signals" className="inline-flex h-8 items-center gap-1 rounded-[0.6rem] border border-line bg-card px-2.5 text-xs font-medium text-fg2 hover:bg-raised hover:text-fg">
@@ -137,7 +137,7 @@ export function ExecutionView() {
             </>
           )}
         </div>
-      </Card>
+      </Card>}
     </>
   );
 }

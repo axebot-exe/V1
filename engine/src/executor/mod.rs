@@ -407,7 +407,7 @@ impl ExecutorService {
                 fanout: summary.total_sent,
                 winner: summary.winner,
                 signature: summary.winning_signature.clone(),
-                cu_used: if summary.winner.is_some() { 48_000 } else { 2_500 },
+                cu_used: 0,
                 reverts: RevertBreakdown::default(),
                 outcome,
                 note: if shadow { Some("Shadow mode: simulated, nothing sent".into()) } else { None },

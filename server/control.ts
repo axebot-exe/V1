@@ -99,7 +99,7 @@ export class ControlPlane extends EventEmitter {
     const totalFanout = enabled.reduce((a, [, p]) => a + p.fanout, 0);
     const tipped = enabled.filter(([id]) => id !== 'tpu').map(([, p]) => (p.min_tip_sol + p.max_tip_sol) / 2);
     // Use configured SWQoS tip if enabled, otherwise realistic 0.002 SOL baseline tip for live-parity simulation.
-    const landerTip = tipped.length ? Math.min(...tipped) : 0.002;
+    const landerTip = tipped.length ? Math.min(...tipped) : 0;
     const prioritySol = (l.tx.priority_fee_lamports || 0) / 1e9;
     const baseFeeSol = 0.000_005;
     const dupRevertsSol = Math.max(0, totalFanout - 1) * 0.000_006;
@@ -278,7 +278,7 @@ export class ControlPlane extends EventEmitter {
               ...l,
               sent: l.sent + perLander,
               wins: l.wins + won,
-              slotDeltaSum: l.slotDeltaSum + (won ? 2 : 0),
+              slotDeltaSum: l.slotDeltaSum,
             };
           });
           this.publish({ type: 'landers_updated', ts: e.ts, landers: r.landers });
@@ -335,7 +335,7 @@ export class ControlPlane extends EventEmitter {
                 closedAt: Date.now(),
                 entrySol: prev.entrySol,
                 proceedsSol,
-                solUsd: r.balances.solUsd || this.liveBalances.solUsd || 70,
+                solUsd: r.balances.solUsd || this.liveBalances.solUsd || 0,
                 exitReason: 'Live exit',
               };
               r.closed = [cl, ...r.closed].slice(0, 5000);

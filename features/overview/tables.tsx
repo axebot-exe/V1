@@ -136,7 +136,7 @@ export function SignalsTab({ rows }: { rows: FeedEvent[] }) {
   if (!rows.length) return <EmptyState icon={Radar} title="Waiting for shred events">Detections from enabled KOLs and new launches stream here.</EmptyState>;
   return (
     <table className="w-full">
-      <thead><tr><RTh>Token</RTh><RTh right className="hidden md:table-cell">Size</RTh><RTh right className="hidden lg:table-cell">Fan-out</RTh><RTh className="hidden lg:table-cell">Winner</RTh><RTh className="hidden xl:table-cell">Reverts</RTh><RTh>Outcome</RTh><RTh right className="hidden sm:table-cell">Slot</RTh></tr></thead>
+      <thead><tr><RTh>Token</RTh><RTh right className="hidden md:table-cell">Size</RTh><RTh right className="hidden lg:table-cell">Fan-out</RTh><RTh className="hidden lg:table-cell">Lander</RTh><RTh className="hidden xl:table-cell">Details</RTh><RTh>Outcome</RTh><RTh right className="hidden sm:table-cell">Slot</RTh></tr></thead>
       <tbody>
         {rows.map((e) => {
           const rev = REVERT_META.reduce((a, m) => a + e.reverts[m.key], 0);
@@ -144,9 +144,9 @@ export function SignalsTab({ rows }: { rows: FeedEvent[] }) {
             <tr key={e.id} className="flash-in hover:bg-card">
               <RTd><TokenCell symbol={e.symbol} badge={e.kind === 'sell' ? 'SELL' : e.kind === 'launch' ? 'LAUNCH' : 'KOL BUY'} mint={e.mint} ts={e.ts} image={e.image} sub={<>{VENUE_SHORT[e.venue].toLowerCase()} · {at(state, e.kolId)}</>} /></RTd>
               <RTd right className="hidden md:table-cell"><NumCell top={`${fmtSol(e.sizeSol, e.kind === 'sell' ? 4 : 2)} SOL`} bottom={e.kind === 'sell' ? 'proceeds' : 'buy size'} /></RTd>
-              <RTd right className="hidden lg:table-cell"><NumCell top={e.fanout ? `${e.fanout} tx` : '—'} bottom={e.cuUsed ? `${fmtCompact(e.cuUsed)} CU` : 'not sent'} /></RTd>
-              <RTd className="hidden lg:table-cell"><div className="text-[0.95rem]">{e.winner ? <Link href="/execution" className="hover:text-accent hover:underline">{LANDER_NAME[e.winner]}</Link> : <span className="text-muted">—</span>}</div><div className="text-[0.88rem] text-muted">{e.fanout ? `${rev} reverted` : ''}</div></RTd>
-              <RTd className="hidden xl:table-cell">{e.fanout && e.kind !== 'sell' ? <div className="w-40"><RevertBar r={e.reverts} total={e.fanout} /><div className="mt-1.5 truncate text-[0.75rem] text-muted tabular-nums">{REVERT_META.filter((m) => e.reverts[m.key]).map((m) => `${m.short} ${e.reverts[m.key]}`).join(' · ') || 'none'}</div></div> : <span className="text-[0.88rem] text-muted">{e.note ?? '—'}</span>}</RTd>
+              <RTd right className="hidden lg:table-cell"><NumCell top={e.fanout ? `${e.fanout} tx` : '—'} bottom={e.fanout ? (e.cuUsed && e.cuUsed !== 48_000 && e.cuUsed !== 2_500 ? `${fmtCompact(e.cuUsed)} CU` : 'dispatched') : 'not sent'} /></RTd>
+              <RTd className="hidden lg:table-cell"><div className="text-[0.95rem]">{e.winner ? <Link href="/execution" className="hover:text-accent hover:underline">{LANDER_NAME[e.winner]}</Link> : <span className="text-muted">—</span>}</div>{rev > 0 && <div className="text-[0.88rem] text-muted">{rev} reverted</div>}</RTd>
+              <RTd className="hidden xl:table-cell">{rev > 0 && e.fanout && e.kind !== 'sell' ? <div className="w-40"><RevertBar r={e.reverts} total={e.fanout} /><div className="mt-1.5 truncate text-[0.75rem] text-muted tabular-nums">{REVERT_META.filter((m) => e.reverts[m.key]).map((m) => `${m.short} ${e.reverts[m.key]}`).join(' · ')}</div></div> : <span className="text-[0.88rem] text-muted">{e.note ?? (e.fanout ? 'accepted' : '—')}</span>}</RTd>
               <RTd><StatusChip tone={OUTCOME[e.outcome].tone}>{OUTCOME[e.outcome].label}</StatusChip></RTd>
               <RTd right className="hidden sm:table-cell"><NumCell top={`#${fmtSlot(e.slot)}`} bottom={fmtClock(e.ts)} /></RTd>
             </tr>

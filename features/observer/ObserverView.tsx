@@ -218,7 +218,7 @@ export function ObserverView() {
                   <StatsRow label="Live · Last 20" s={report.liveRecent20} />
                   <StatsRow label="Live · All-Time" s={report.liveAll} />
                   <StatsRow label="Paper · Last 100" s={report.paperRecent100} />
-                  <StatsRow label="Paper · All-Time ($100→$4.5k)" s={report.paperAll} />
+                  <StatsRow label="Paper · All-Time" s={report.paperAll} />
                 </tbody>
               </table>
             </div>

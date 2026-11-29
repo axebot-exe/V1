@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
-import { Check, Lock, Plus, Power, RefreshCw, Trash2, WifiOff } from '@/components/icons';
+import { Check, Lock, Plus, Power, RefreshCw, Trash2 } from '@/components/icons';
 import { Badge, Button, Modal, Toggle, cx } from '@/components/ui';
 import { useCommand, useTerminal } from '@/lib/store';
 import { fmtAgo, fmtSol, shortKey } from '@/lib/format';
@@ -45,7 +45,7 @@ export function SecretField({ id }: { id: string }) {
 
 // ---------- 1. network ----------
 export function NetworkTab() {
-  const { state, simulateDrop, toast } = useTerminal();
+
   return (
     <div className="grid gap-5">
       <Section title="RPC" desc="Credentials never go in URLs. Put API keys in the RPC API key secret; the engine sends it as a header.">
@@ -61,12 +61,7 @@ export function NetworkTab() {
         <TextField path="network.shredstream_url" label="ShredStream endpoint" placeholder="grpc://…" mono />
         <SecretField id="network.shredstream_token" />
       </Section>
-      <Section title="Connection test" desc="Test WebSocket telemetry reconnect behavior.">
-        <div className="flex flex-wrap items-center gap-3 sm:col-span-2 xl:col-span-3">
-          <Button icon={WifiOff} onClick={() => { simulateDrop(); toast('Simulated a dropped connection'); }} disabled={state.connection !== 'open'}>Simulate connection drop</Button>
-          <span className="text-xs text-muted">Shows the reconnect banner and auto-reconnect with backoff.</span>
-        </div>
-      </Section>
+
     </div>
   );
 }
@@ -277,32 +272,10 @@ export function TreasuryTab() {
 
 // ---------- 7. security ----------
 export function SecurityTab() {
-  const { state, auth, toast } = useTerminal();
+  const { state, auth } = useTerminal();
   const setSecretCount = Object.values(state.config?.secrets ?? {}).filter((s) => s.set).length;
   return (
     <div className="grid gap-5">
-      <Section title="Two-step authentication (2FA)" desc="Require a 6-digit authenticator code (Google Authenticator / Authy / 1Password) in addition to your operator token.">
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-line bg-card px-4 py-3.5 sm:col-span-2 lg:col-span-3">
-          <div className="flex items-start gap-3">
-            <span className="mt-0.5 grid size-9 shrink-0 place-items-center rounded-lg border border-line2 bg-raised text-fg2">
-              <Lock className="size-4" aria-hidden />
-            </span>
-            <div>
-              <div className="flex items-center gap-2 text-sm font-semibold text-fg">
-                Authenticator App (TOTP)
-                <Badge tone="neutral">Not enabled</Badge>
-              </div>
-              <p className="mt-0.5 text-xs text-muted">
-                Protects terminal login, Live Mode activation, and secret changes with a time-based 6-digit code.
-              </p>
-            </div>
-          </div>
-          <Button variant="primary" onClick={() => toast('2FA TOTP enrollment ready to wire on control plane', 'info')}>
-            Set up 2FA
-          </Button>
-        </div>
-      </Section>
-
       <Section title="Access & encryption" desc="Current control-plane authentication, encrypted secret vault, and audit trail.">
         <div className="rounded-xl border border-line bg-card px-4 py-3">
           <div className="text-xs text-muted">Operator authentication</div>

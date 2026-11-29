@@ -84,8 +84,10 @@ function WalletCard({
   providerLabel,
   subtitleNote = 'on-chain',
   address,
+  addressFallback = 'Not connected',
   sol,
   usdc,
+  showUsdc = false,
   solUsd,
   primaryAction,
   secondaryAction,
@@ -100,8 +102,10 @@ function WalletCard({
   providerLabel: string;
   subtitleNote?: string;
   address: string | null;
+  addressFallback?: string;
   sol: number;
   usdc: number;
+  showUsdc?: boolean;
   solUsd: number;
   primaryAction: React.ReactNode;
   secondaryAction?: React.ReactNode;
@@ -147,7 +151,7 @@ function WalletCard({
               </span>
             </div>
             <div className="mt-1 flex items-center gap-2 text-xs text-muted">
-              <span className="num text-fg2" title={address ?? undefined}>{address ? shortKey(address, 4) : 'Not connected'}</span>
+              <span className="num text-fg2" title={address ?? undefined}>{address ? shortKey(address, 4) : addressFallback}</span>
               {address && (
                 <button
                   type="button"
@@ -186,7 +190,7 @@ function WalletCard({
             ) : (
               <>
                 <span className="text-[2.15rem] font-bold leading-none tracking-tight text-white">{fmtSol(sol, 4)}</span>
-                <span className="text-base font-medium text-fg2">SOL · {usdc.toFixed(2)} USDC</span>
+                <span className="text-base font-medium text-fg2">{showUsdc ? `SOL · ${usdc.toFixed(2)} USDC` : 'SOL'}</span>
               </>
             )}
           </div>
@@ -427,7 +431,8 @@ export function WalletsView() {
       activeHighlight={isShadow}
       providerLabel="Paper Simulator"
       subtitleNote={`paper equity · ${paperOpen.length} open`}
-      address="ShadowPaper1111111111111111111111111111111"
+      address={null}
+      addressFallback="Simulated"
       sol={paperEquitySol}
       usdc={0}
       solUsd={b.solUsd}
@@ -529,6 +534,7 @@ export function WalletsView() {
       address={hotWallet}
       sol={b.sol + b.wsol}
       usdc={b.usdc}
+      showUsdc
       solUsd={b.solUsd}
       onCopy={(a) => void copyText(a)}
       onReceive={hotWallet ? () => setReceiveAddr({ label: 'Bot Trading Wallet', addr: hotWallet }) : undefined}
