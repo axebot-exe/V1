@@ -256,7 +256,9 @@ export class SolanaLiveFeed {
       if (e.type === 'config_updated') this.reload();
       if (e.type === 'kols_updated') this.syncKolSubscriptions();
       if (e.type === 'position_updated') {
-        if (e.positions) {
+        if ((e as { paper?: boolean }).paper) {
+          this.paper.clear();
+        } else if (e.positions) {
           const liveMints = new Set(e.positions.map((p) => p.mint));
           for (const mint of this.paper.keys()) if (!liveMints.has(mint)) this.paper.delete(mint);
         }
@@ -469,7 +471,7 @@ export class SolanaLiveFeed {
       if (!msg.mint) return;
 
       // 1. Live mainnet trade update for an open Shadow paper position -> real mark-to-market PnL + full exit engine.
-      if (this.cp.engineStatus === 'SHADOW' && (msg.txType === 'buy' || msg.txType === 'sell') && this.paper.has(msg.mint)) {
+      if (this.cp.engineStatus === 'SHADOW' && !this.rustDrivesPaper && (msg.txType === 'buy' || msg.txType === 'sell') && this.paper.has(msg.mint)) {
         this.onPaperTrade(msg.mint, msg.vSolInBondingCurve, msg.vTokensInBondingCurve);
         // 1b. Instant exit on dev dump or mirrored KOL sell (if position is still open after tick)
         if (msg.txType === 'sell' && msg.traderPublicKey && this.paper.has(msg.mint)) {
@@ -516,7 +518,7 @@ export class SolanaLiveFeed {
       }
 
       // 2b. Mode C Paper Parity: Creator / Dev Buyback (>= 0.5 SOL, >2.5s after launch) in SHADOW mode
-      if (msg.txType === 'buy' && msg.traderPublicKey && this.cp.engineStatus === 'SHADOW') {
+      if (msg.txType === 'buy' && msg.traderPublicKey && this.cp.engineStatus === 'SHADOW' && !this.rustDrivesPaper) {
         const cfg = this.cp.configState().config;
         const known = this.knownLaunchCreators.get(msg.mint);
         if (
@@ -566,6 +568,7 @@ export class SolanaLiveFeed {
         // Rolling 40-creator subscription in SHADOW mode so PumpPortal delivers creator buyback events for Paper Mode C.
         if (
           this.cp.engineStatus === 'SHADOW' &&
+          !this.rustDrivesPaper &&
           this.cp.configState().config.strategy.modes.creator_buyback &&
           !this.watchedKolKeys.has(msg.traderPublicKey) &&
           !this.subscribedPaperCreators.includes(msg.traderPublicKey)
@@ -1197,7 +1200,7 @@ export class SolanaLiveFeed {
             sig,
           );
           const p = this.paper.get(ev.mint);
-          if (p) {
+          if (p && !this.rustDrivesPaper) {
             p.pos = { ...p.pos, image: imgUrl };
             this.cp.updatePaperState(this.listPaperPositions());
           }
@@ -1349,7 +1352,7 @@ export class SolanaLiveFeed {
           const postAmt = postTok.get(mint) ?? 0;
           if (preAmt - postAmt > preAmt * 0.25) {
             const held = this.paper.get(mint);
-            if (held && held.pos.kolId === kolForExit.id) {
+            if (held && !this.rustDrivesPaper && held.pos.kolId === kolForExit.id) {
               this.closePaperPosition(mint, `Mirrored KOL sell (${kolForExit.label})`);
             }
             if (this.cp.engineStatus === 'RUNNING') {

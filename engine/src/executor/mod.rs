@@ -265,7 +265,29 @@ impl ExecutorService {
         if self.recent_buy_mints.len() > 500 {
             self.recent_buy_mints.retain(|_, &mut t| now_ms.saturating_sub(t) < 60_000);
         }
-        if let Some(exits) = &self.exit_engine {
+        let shadow = self.shadow_mode.load(Ordering::Relaxed);
+        if shadow {
+            let shadow_blocked = self
+                .shadow_trader
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().cloned())
+                .map(|st| {
+                    let ex = st.exits();
+                    ex.list_positions().len() >= 5 || ex.get_position(&trigger.mint).is_some()
+                })
+                .unwrap_or(false);
+            if shadow_blocked {
+                return BurstDispatchSummary {
+                    slot: trigger.trigger_slot,
+                    total_sent: 0,
+                    accepted: 0,
+                    winner: None,
+                    winning_signature: None,
+                    results: Vec::new(),
+                };
+            }
+        } else if let Some(exits) = &self.exit_engine {
             // Only count on-chain confirmed positions (`token_balance > 0`) toward the max-5 cap
             // so strict Slot-0 Custom(6001) reverts never lock out subsequent launches.
             let confirmed_open = exits
@@ -285,7 +307,6 @@ impl ExecutorService {
             }
         }
         let cfg = self.cfg.read().expect("executor config lock").clone();
-        let shadow = self.shadow_mode.load(Ordering::Relaxed);
         let variants = self.fanout.build_variants(
             &trigger,
             &cfg.landers,

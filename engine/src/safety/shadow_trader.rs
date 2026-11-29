@@ -5,7 +5,10 @@
 //! and 0-block LocalShred Dev-Dump / KOL-Sell detector as Real SOL — with ZERO signing,
 //! ZERO transaction transmission, and ZERO shared state with the live `RUNNING` engine.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -24,17 +27,21 @@ struct ShadowPosMeta {
     symbol: String,
     proceeds_sol: f64,
     realized_sol: f64,
+    trigger_slot: u64,
     buy_slot: u64,
     last_price_sol: f64,
     last_v_sol: f64,
     last_v_tokens: f64,
     last_sell_at_ms: u64,
     in_flight_sell: bool,
+    pending_full_sell: Option<String>,
 }
 
 pub struct ShadowTrader {
     exits: Arc<ExitEngine>,
     meta: DashMap<PubkeyBytes, ShadowPosMeta>,
+    active: AtomicBool,
+    open_lock: Mutex<()>,
     rpc_url: String,
     http: reqwest::Client,
     outbound_tx: broadcast::Sender<Value>,
@@ -106,6 +113,8 @@ impl ShadowTrader {
         Self {
             exits,
             meta: DashMap::new(),
+            active: AtomicBool::new(false),
+            open_lock: Mutex::new(()),
             rpc_url,
             http,
             outbound_tx,
@@ -116,6 +125,20 @@ impl ShadowTrader {
 
     pub fn exits(&self) -> Arc<ExitEngine> {
         Arc::clone(&self.exits)
+    }
+
+    pub fn set_active(&self, active: bool) {
+        let prev = self.active.swap(active, Ordering::Relaxed);
+        if prev && !active {
+            // Leaving SHADOW (to RUNNING / PAUSED / KILLED): clear open shadow positions so
+            // RUNNING has strictly 0 shadow RPC polling & 0 shadow shred overhead, and no zombie resurrection.
+            let open = self.exits.list_positions();
+            for p in open {
+                self.exits.remove_position(&p.mint);
+                self.meta.remove(&p.mint);
+            }
+            self.emit_paper_positions(None);
+        }
     }
 
     pub fn has_position(&self, mint: &PubkeyBytes) -> bool {
@@ -130,8 +153,14 @@ impl ShadowTrader {
         cfg: ExecutorRuntimeConfig,
         total_variants: usize,
     ) {
-        // Match Real SOL direct-native venues (Pump.fun + PumpSwap only).
-        if trigger.venue != Venue::PumpFun && trigger.venue != Venue::PumpSwap {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        // Match Real SOL direct-native SOL-quoted venues (Pump.fun + SOL-quoted PumpSwap only).
+        if (trigger.venue != Venue::PumpFun && trigger.venue != Venue::PumpSwap)
+            || trigger.quote_mint != WSOL_MINT
+            || trigger.mint == WSOL_MINT
+        {
             return;
         }
         // Match Real SOL max-5 concurrent open positions cap & no duplicate open mint.
@@ -401,11 +430,6 @@ impl ShadowTrader {
             _ => trigger.dex_accounts.get(8) == Some(&TOKEN_2022_PROGRAM_ID),
         };
 
-        // Re-check cap right before insert.
-        if self.exits.list_positions().len() >= 5 || self.exits.get_position(&trigger.mint).is_some() {
-            return;
-        }
-
         let mint_str = bs58_pk(&trigger.mint);
         let symbol = if trigger_symbol.is_empty() {
             mint_str[..mint_str.len().min(5)].to_string()
@@ -413,45 +437,56 @@ impl ShadowTrader {
             trigger_symbol
         };
 
-        let high_conviction = matches!(trigger.kind, TriggerKind::KolBuy { .. });
-        let _ = self.exits.register_position(
-            ManagedPosition {
-                mint: trigger.mint,
-                pool_or_curve: trigger.pool_pda,
-                bot_token_account: [0u8; 32],
-                venue: trigger.venue,
-                is_token_2022,
-                opened_at_secs: now_secs(),
-                opened_slot: landed_slot,
-                entry_price_sol: entry_sol,
-                token_balance: raw_tokens,
-                initial_tokens: tokens_ui,
-                peak_price_sol: post_price_sol,
-                breakeven_armed: false,
-                instant_tp_fired: false,
-                dex_accounts: trigger.dex_accounts.clone(),
-                same_slot_tp_fired: false,
-                fired_steps: vec![],
-                creator,
-                kol_id: kol_id.clone(),
-            },
-            high_conviction,
-        );
-
-        self.meta.insert(
-            trigger.mint,
-            ShadowPosMeta {
-                symbol: symbol.clone(),
-                proceeds_sol: 0.0,
-                realized_sol: 0.0,
-                buy_slot: landed_slot,
-                last_price_sol: post_price_sol,
-                last_v_sol: post_v_sol,
-                last_v_tokens: post_v_tokens,
-                last_sell_at_ms: 0,
-                in_flight_sell: false,
-            },
-        );
+        // Atomic cap/duplicate check + insert meta BEFORE exits so monitor/dev-dump never sees an uninitialized meta.
+        {
+            let _guard = self.open_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.active.load(Ordering::Relaxed)
+                || self.exits.list_positions().len() >= 5
+                || self.exits.get_position(&trigger.mint).is_some()
+            {
+                return;
+            }
+            self.meta.insert(
+                trigger.mint,
+                ShadowPosMeta {
+                    symbol: symbol.clone(),
+                    proceeds_sol: 0.0,
+                    realized_sol: 0.0,
+                    trigger_slot: trigger.trigger_slot,
+                    buy_slot: landed_slot,
+                    last_price_sol: post_price_sol,
+                    last_v_sol: post_v_sol,
+                    last_v_tokens: post_v_tokens,
+                    last_sell_at_ms: 0,
+                    in_flight_sell: false,
+                    pending_full_sell: None,
+                },
+            );
+            let high_conviction = matches!(trigger.kind, TriggerKind::KolBuy { .. });
+            let _ = self.exits.register_position(
+                ManagedPosition {
+                    mint: trigger.mint,
+                    pool_or_curve: trigger.pool_pda,
+                    bot_token_account: [0u8; 32],
+                    venue: trigger.venue,
+                    is_token_2022,
+                    opened_at_secs: now_secs(),
+                    opened_slot: landed_slot,
+                    entry_price_sol: entry_sol,
+                    token_balance: raw_tokens,
+                    initial_tokens: tokens_ui,
+                    peak_price_sol: post_price_sol,
+                    breakeven_armed: false,
+                    instant_tp_fired: false,
+                    dex_accounts: trigger.dex_accounts.clone(),
+                    same_slot_tp_fired: false,
+                    fired_steps: vec![],
+                    creator,
+                    kol_id: kol_id.clone(),
+                },
+                high_conviction,
+            );
+        }
 
         info!(
             mint = %mint_str,
@@ -467,6 +502,9 @@ impl ShadowTrader {
 
     /// 0-Block Dev-Dump / KOL Mirror Sell triggered directly from LocalShred (<1ms, Slot +0).
     pub fn on_dev_dump(self: &Arc<Self>, mint: PubkeyBytes) {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(pos) = self.exits.get_position(&mint) else {
             return;
         };
@@ -491,6 +529,10 @@ impl ShadowTrader {
     fn spawn_sell(self: &Arc<Self>, mint: PubkeyBytes, sell_pct: u8, reason: String) {
         if let Some(mut m) = self.meta.get_mut(&mint) {
             if m.in_flight_sell {
+                // Never drop an urgent 100% sell (dev-dump, KOL mirror, or manual 100%) while a partial TP is in-flight!
+                if sell_pct >= 100 {
+                    m.pending_full_sell = Some(reason);
+                }
                 return;
             }
             m.in_flight_sell = true;
@@ -504,7 +546,8 @@ impl ShadowTrader {
         });
     }
 
-    async fn execute_shadow_sell(self: Arc<Self>, mint: PubkeyBytes, sell_pct: u8, reason: String) {
+    async fn execute_shadow_sell(self: Arc<Self>, mint: PubkeyBytes, mut sell_pct: u8, mut reason: String) {
+        loop {
         // Simulate realistic 1-slot (~400ms) on-chain sell landing delay (so fast rugs/dev-dumps incur real slippage!).
         tokio::time::sleep(Duration::from_millis(400)).await;
 
@@ -536,8 +579,13 @@ impl ShadowTrader {
                     .await
                     .and_then(|vals| vals.first().and_then(decode_b64_account))
                     .and_then(|b| parse_pumpfun_curve(&b));
-                if let Some((vt, vs_lam, _rs, _complete)) = live {
-                    (vs_lam as f64 / 1e9, vt.max(1.0), 0.9875)
+                if let Some((vt, vs_lam, _rs, complete)) = live {
+                    if !complete && vt > 0.0 && vs_lam > 0 {
+                        (vs_lam as f64 / 1e9, vt.max(1.0), 0.9875)
+                    } else {
+                        let fb = self.meta.get(&mint).map(|m| (m.last_v_sol, m.last_v_tokens)).unwrap_or((30.0, 1e9));
+                        (fb.0, fb.1.max(1.0), 0.9875)
+                    }
                 } else {
                     let fb = self.meta.get(&mint).map(|m| (m.last_v_sol, m.last_v_tokens)).unwrap_or((30.0, 1e9));
                     (fb.0, fb.1.max(1.0), 0.9875)
@@ -596,6 +644,8 @@ impl ShadowTrader {
                 .map(|m| m.symbol.clone())
                 .unwrap_or_else(|| m_str[..m_str.len().min(5)].to_string());
             let buy_slot = meta_owned.as_ref().map(|m| m.buy_slot).unwrap_or(pos.opened_slot);
+            let trigger_slot = meta_owned.as_ref().map(|m| m.trigger_slot).unwrap_or(buy_slot);
+            let slot_delta = buy_slot.saturating_sub(trigger_slot);
             let closed_at = now_ms();
             let closed = json!({
                 "id": format!("cl_paper_{}_{:x}", &m_str[..m_str.len().min(10)], closed_at),
@@ -610,6 +660,7 @@ impl ShadowTrader {
                 "solUsd": 0.0,
                 "exitReason": reason,
                 "buySlot": buy_slot,
+                "slotDelta": slot_delta,
             });
             info!(
                 mint = %m_str,
@@ -620,18 +671,32 @@ impl ShadowTrader {
                 "ShadowTrader closed 1:1 Real-SOL paper position"
             );
             self.emit_paper_positions(Some(closed));
+            return;
         } else {
             let new_raw = (rem_tokens_ui * 1e6).round().max(1.0) as u64;
             self.exits.set_token_balance(&mint, new_raw);
-            if let Some(mut m) = self.meta.get_mut(&mint) {
+            let queued_full = if let Some(mut m) = self.meta.get_mut(&mint) {
                 m.proceeds_sol = ((m.proceeds_sol + net_sol_out) * 1e6).round() / 1e6;
                 m.realized_sol = m.proceeds_sol;
                 m.last_price_sol = v_sol_now / v_tokens_now;
                 m.last_v_sol = v_sol_now;
                 m.last_v_tokens = v_tokens_now;
-                m.in_flight_sell = false;
-            }
+                let q = m.pending_full_sell.take();
+                if q.is_none() {
+                    m.in_flight_sell = false;
+                }
+                q
+            } else {
+                None
+            };
             self.emit_paper_positions(None);
+            if let Some(full_reason) = queued_full {
+                sell_pct = 100;
+                reason = full_reason;
+                continue;
+            }
+            return;
+        }
         }
     }
 
@@ -641,6 +706,9 @@ impl ShadowTrader {
         let mut ticker = tokio::time::interval(Duration::from_millis(400));
         loop {
             ticker.tick().await;
+            if !self.active.load(Ordering::Relaxed) {
+                continue;
+            }
             let positions = self.exits.list_positions();
             if positions.is_empty() {
                 continue;
@@ -677,8 +745,12 @@ impl ShadowTrader {
                             .get(start)
                             .and_then(decode_b64_account)
                             .and_then(|b| parse_pumpfun_curve(&b));
-                        if let Some((vt, vs, rs, _complete)) = parsed {
-                            let px = if vt > 0.0 { (vs as f64 / 1e9) / vt } else { 0.0 };
+                        if let Some((vt, vs, rs, complete)) = parsed {
+                            if complete || vt <= 0.0 || vs == 0 {
+                                self.spawn_sell(pos.mint, 100, "Graduated (curve complete)".to_string());
+                                continue;
+                            }
+                            let px = (vs as f64 / 1e9) / vt;
                             (px, vs, rs, vt)
                         } else {
                             continue;
@@ -731,7 +803,7 @@ impl ShadowTrader {
         }
     }
 
-    fn emit_paper_positions(&self, closed: Option<Value>) {
+    pub fn emit_paper_positions(&self, closed: Option<Value>) {
         let positions = self.exits.list_positions();
         let ui_positions: Vec<Value> = positions
             .into_iter()

@@ -524,6 +524,8 @@ async fn connect_bridge_once(
     sink.send(Message::Text(snapshot.to_string().into()))
         .await
         .map_err(|e| e.to_string())?;
+    // Reconcile control plane with exact Rust ShadowTrader open positions on reconnect (clears stale ghosts).
+    ctx.shadow_trader.emit_paper_positions(None);
 
     let mut outbound_rx = ctx.outbound_tx.subscribe();
 
@@ -558,6 +560,7 @@ async fn connect_bridge_once(
                                     ctx.breakers.reset();
                                 }
                                 ctx.executor.set_shadow_mode(next == "SHADOW");
+                                ctx.shadow_trader.set_active(next == "SHADOW");
                                 ctx.executor.set_paused(next != "RUNNING" && next != "SHADOW");
                                 if let Ok(mut st) = ctx.engine_status.write() {
                                     *st = next.to_string();
@@ -571,6 +574,7 @@ async fn connect_bridge_once(
                             }
                             "kill" => {
                                 let reason = cmd.get("reason").and_then(|v| v.as_str()).unwrap_or("Emergency kill");
+                                ctx.shadow_trader.set_active(false);
                                 ctx.executor.set_paused(true);
                                 if let Ok(mut st) = ctx.engine_status.write() {
                                     *st = "KILLED".to_string();

@@ -357,15 +357,25 @@ export class ControlPlane extends EventEmitter {
             };
             r.closed = [closed, ...r.closed].slice(0, 5000);
             this.db.insertClosed(closed);
-            void this.resolveClosedLandingSlot(closed.id, closed.mint, closed.buySlot ?? null);
+            if (closed.slotDelta == null && !closed.id.startsWith('cl_paper_')) {
+              void this.resolveClosedLandingSlot(closed.id, closed.mint, closed.buySlot ?? null);
+            }
             this.cloud?.syncClosed(closed);
             this.recordPaperKolOutcome(closed);
             const net = closed.proceedsSol - closed.entrySol;
             r.session = { ...r.session, realizedSol: +(r.session.realizedSol + net).toFixed(6) };
           }
+          const newlyOpened = enrichedPaper.filter((p) => !prevPaper.some((x) => x.mint === p.mint)).length;
+          if (newlyOpened > 0) {
+            r.session = {
+              ...r.session,
+              fills: r.session.fills + newlyOpened,
+              bursts: r.session.bursts + newlyOpened,
+            };
+          }
           r.positions = [...livePositions, ...enrichedPaper];
           this.publish({ ...e, positions: r.positions, closed });
-          if (closed) this.publish({ type: 'session_updated', ts: Date.now(), session: r.session });
+          if (closed || newlyOpened > 0) this.publish({ type: 'session_updated', ts: Date.now(), session: r.session });
           return;
         }
         const prevLive = r.positions.filter((p) => !p.id.startsWith('paper_'));
@@ -492,7 +502,8 @@ export class ControlPlane extends EventEmitter {
     const wallet = this.cfg.config.wallets.hot_wallet_pubkey;
     const rpcUrl = this.rpcHttpUrl();
     if (!mint) return;
-    const isPaper = typeof knownBuySlot === 'number' && knownBuySlot > 0;
+    const isPaper = closedId.startsWith('cl_paper_') || (typeof knownBuySlot === 'number' && knownBuySlot > 0);
+    if (isPaper && !(typeof knownBuySlot === 'number' && knownBuySlot > 0)) return;
     if (!isPaper && !wallet) return;
     const rpc = async <T>(method: string, params: unknown[]): Promise<T | null> => {
       const ctrl = new AbortController();
@@ -768,7 +779,7 @@ export class ControlPlane extends EventEmitter {
       ?? r.positions.find((p) => p.mint === mint);
     if (!pos) throw new HttpError(404, 'No open position for that mint');
     if (pos.id.startsWith('paper_')) {
-      if (this.engineSource === 'bridge' && this.engineStatus === 'SHADOW') {
+      if (this.engineSource === 'bridge') {
         try {
           await this.engine.command({ type: 'sell', mint, pct, paper: true });
           this.db.audit({ ...a, action: 'position.sell', target: mint, detail: { pct, paper: true, rustShadow: true } });
