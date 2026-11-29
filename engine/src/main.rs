@@ -524,10 +524,9 @@ async fn connect_bridge_once(
     sink.send(Message::Text(snapshot.to_string().into()))
         .await
         .map_err(|e| e.to_string())?;
+    let mut outbound_rx = ctx.outbound_tx.subscribe();
     // Reconcile control plane with exact Rust ShadowTrader open positions on reconnect (clears stale ghosts).
     ctx.shadow_trader.emit_paper_positions(None);
-
-    let mut outbound_rx = ctx.outbound_tx.subscribe();
 
     loop {
         tokio::select! {

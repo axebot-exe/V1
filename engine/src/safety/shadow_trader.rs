@@ -616,6 +616,11 @@ impl ShadowTrader {
             }
         };
 
+        if !self.active.load(Ordering::Relaxed) || self.exits.get_position(&mint).is_none() {
+            self.meta.remove(&mint);
+            return;
+        }
+
         // Exact constant-product AMM sell output minus protocol fee minus real sell SWQoS min_tip + priority fee.
         let gross_sol_out = (v_sol_now * sell_tokens_ui) / (v_tokens_now + sell_tokens_ui);
         let cfg = self.executor.runtime_config();

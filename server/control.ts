@@ -208,10 +208,12 @@ export class ControlPlane extends EventEmitter {
     const want = this.db.listKols();
     for (const k of rt?.kols ?? []) if (!want.some((w) => w.id === k.id)) await this.engine.command({ type: 'kol.remove', id: k.id }).catch(() => {});
     for (const k of want) await this.engine.command({ type: 'kol.upsert', kol: k }).catch(() => {});
-    // Preserve existing paper positions & live status across bridge reconnects (including across disconnect -> reconnect).
-    const prevPaperPositions = this.savedPaperPositions.length > 0
-      ? this.savedPaperPositions
-      : (this.rt?.positions ?? []).filter((p) => p.id.startsWith('paper_'));
+    // Preserve existing paper positions across reconnects (when Rust bridge is authoritative, only keep positions emitted after connect).
+    const prevPaperPositions = this.engine.source === 'bridge'
+      ? (this.rt?.positions ?? []).filter((p) => p.id.startsWith('paper_'))
+      : (this.savedPaperPositions.length > 0
+        ? this.savedPaperPositions
+        : (this.rt?.positions ?? []).filter((p) => p.id.startsWith('paper_')));
     const prevSession = this.savedSession ?? this.rt?.session ?? null;
     // Auto-restore persisted engine mode (SHADOW or RUNNING) across restarts/redeploys so deploys never leave the bot stuck PAUSED.
     const savedMode = this.db.getMeta('engine_mode');
@@ -254,8 +256,10 @@ export class ControlPlane extends EventEmitter {
     if (e.type === 'connected') {
       const next = this.engine.runtime();
       if (next) {
-        if (this.savedPaperPositions.length > 0) {
+        if (this.engine.source !== 'bridge' && this.savedPaperPositions.length > 0) {
           next.positions = [...next.positions.filter((p) => !p.id.startsWith('paper_')), ...this.savedPaperPositions];
+        } else if (this.engine.source === 'bridge') {
+          this.savedPaperPositions = [];
         }
         if (this.savedSession) next.session = this.savedSession;
         if (this.liveBalances.sol > 0 || this.liveBalances.solUsd > 0) {
@@ -334,6 +338,7 @@ export class ControlPlane extends EventEmitter {
         break;
       case 'position_updated': {
         if (e.paper) {
+          this.savedPaperPositions = [];
           const livePositions = r.positions.filter((p) => !p.id.startsWith('paper_'));
           const prevPaper = r.positions.filter((p) => p.id.startsWith('paper_'));
           const enrichedPaper = e.positions.map((p) => {
