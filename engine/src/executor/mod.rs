@@ -226,13 +226,18 @@ impl ExecutorService {
                 results: Vec::new(),
             };
         }
-        // Atomic in-flight + 60s mint dedupe so LocalShred (slot 0) and whal-api bridge (slot +1) never double-buy.
+        // Atomic in-flight dedupe: 60s on CreateV2 launches, 12s on KOL / Mode C Dev Buybacks
+        // so hot runners can be re-entered after a prior TP exit (still blocked while position is open).
+        let dedupe_ms: u64 = match trigger.kind {
+            TriggerKind::KolBuy { .. } => 12_000,
+            TriggerKind::ZeroBlockLaunch { .. } => 60_000,
+        };
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         if let Some(prev) = self.recent_buy_mints.get(&trigger.mint) {
-            if now_ms.saturating_sub(*prev) < 60_000 {
+            if now_ms.saturating_sub(*prev) < dedupe_ms {
                 return BurstDispatchSummary {
                     slot: trigger.trigger_slot,
                     total_sent: 0,

@@ -213,6 +213,7 @@ export class SolanaLiveFeed {
   private creatorLaunches = new Map<string, number[]>();
   private ruggedCreators = new Set<string>();
   private liveCreators = new Map<string, string>();
+  private knownLaunchCreators = new Map<string, { creator: string; createdAt: number }>();
   private solUsd = 0;
   private solBalance = 0;
   private wsolBalance = 0;
@@ -510,7 +511,55 @@ export class SolanaLiveFeed {
         return;
       }
 
+      // 2b. Mode C Paper Parity: Creator / Dev Buyback (>= 0.5 SOL, >2.5s after launch) in SHADOW mode
+      if (msg.txType === 'buy' && msg.traderPublicKey && this.cp.engineStatus === 'SHADOW') {
+        const cfg = this.cp.configState().config;
+        const known = this.knownLaunchCreators.get(msg.mint);
+        if (
+          cfg.strategy.modes.creator_buyback &&
+          known &&
+          known.creator === msg.traderPublicKey &&
+          Date.now() - known.createdAt >= 2_500 &&
+          typeof msg.solAmount === 'number' &&
+          msg.solAmount >= 0.5 &&
+          !this.ruggedCreators.has(msg.traderPublicKey) &&
+          this.paper.size < 5 &&
+          !this.paper.has(msg.mint)
+        ) {
+          const ts = Date.now();
+          const slot = this.cp.currentSlot() || this.lastSlot;
+          const symbol = (msg.symbol || msg.mint.slice(0, 4)).trim().slice(0, 16);
+          const ev: FeedEvent = {
+            id: `cb_${(msg.signature || msg.mint).slice(0, 16)}`,
+            ts,
+            slot,
+            kind: 'kol_buy',
+            kolId: 'creator_buyback',
+            mint: msg.mint,
+            symbol,
+            venue: msg.pool === 'raydium' ? 'Raydium LaunchLab' : 'Pump.fun',
+            sizeSol: cfg.strategy.default_buy_sol,
+            fanout: 0,
+            winner: null,
+            cuUsed: 0,
+            reverts: ZERO_REVERTS,
+            outcome: 'shadow',
+            note: `Dev buyback · ${msg.solAmount.toFixed(2)} SOL`,
+          };
+          this.cp.ingestExternalEvent({ type: 'burst_dispatched', ts, burst: ev }, msg.signature ?? null);
+          this.openPaperPosition(ev, cfg.strategy.default_buy_sol, msg.vSolInBondingCurve, msg.vTokensInBondingCurve, ws, msg.bondingCurveKey, undefined, msg.traderPublicKey);
+          return;
+        }
+      }
+
       if (msg.txType !== 'create') return;
+      if (msg.traderPublicKey) {
+        this.knownLaunchCreators.set(msg.mint, { creator: msg.traderPublicKey, createdAt: Date.now() });
+        if (this.knownLaunchCreators.size > 2000) {
+          const oldest = this.knownLaunchCreators.keys().next().value;
+          if (oldest) this.knownLaunchCreators.delete(oldest);
+        }
+      }
       this.handleNewLaunch({
         mint: msg.mint,
         signature: msg.signature,
