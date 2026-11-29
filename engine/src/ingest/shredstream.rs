@@ -682,28 +682,28 @@ where
                     break;
                 }
             }
-            if !keep {
-                // Zero-alloc (~5ns) capture of standalone SystemProgram::Transfer >= 0.1 SOL for 1-hop rugger funder tracking.
-                for ix in msg.instructions() {
-                    if ix.data.len() == 12
-                        && ix.data[0..4] == [2, 0, 0, 0]
-                        && ix.accounts.len() >= 2
-                        && static_keys
-                            .get(ix.program_id_index as usize)
-                            .map(|p| p.to_bytes())
-                            == Some([0u8; 32])
-                    {
-                        let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap_or([0; 8]));
-                        if lamports >= 100_000_000 {
-                            if let (Some(from), Some(to)) = (
-                                static_keys.get(ix.accounts[0] as usize),
-                                static_keys.get(ix.accounts[1] as usize),
-                            ) {
-                                on_transfer(from.to_bytes(), to.to_bytes());
-                            }
+            // Zero-alloc (~5ns) capture of SystemProgram::Transfer >= 0.1 SOL on ALL txs (keep or !keep) for 1-hop funder tracking.
+            for ix in msg.instructions() {
+                if ix.data.len() == 12
+                    && ix.data[0..4] == [2, 0, 0, 0]
+                    && ix.accounts.len() >= 2
+                    && static_keys
+                        .get(ix.program_id_index as usize)
+                        .map(|p| p.to_bytes())
+                        == Some([0u8; 32])
+                {
+                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap_or([0; 8]));
+                    if lamports >= 100_000_000 {
+                        if let (Some(from), Some(to)) = (
+                            static_keys.get(ix.accounts[0] as usize),
+                            static_keys.get(ix.accounts[1] as usize),
+                        ) {
+                            on_transfer(from.to_bytes(), to.to_bytes());
                         }
                     }
                 }
+            }
+            if !keep {
                 // Also capture PumpSwap creator-fee sweeps (`collect_coin_creator_fee`) even after restarts (~10ns check).
                 let is_pumpswap_fee_sweep = msg.instructions().iter().any(|ix| {
                     ix.data.len() >= 8
@@ -766,7 +766,8 @@ where
                 let Some(&prog_pk) = all_keys.get(ix.program_id_index as usize) else {
                     continue;
                 };
-                if prog_pk == [0u8; 32] {
+                // Only skip unresolved ALT placeholder [0u8; 32] (program IDs in static_keys with [0u8; 32] are real SystemProgram!).
+                if prog_pk == [0u8; 32] && (ix.program_id_index as usize) >= static_keys.len() {
                     continue;
                 }
                 let mut ix_accounts = Vec::with_capacity(ix.accounts.len());

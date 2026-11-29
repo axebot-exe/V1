@@ -439,7 +439,10 @@ fn is_valid_metadata_uri(uri: &str) -> bool {
         || u.starts_with("https://gateway.pinata.cloud/")
         || u.starts_with("https://pump.mypinata.cloud/")
         || u.starts_with("https://metadata.rapidlaunch.io/")
-        || (u.starts_with("https://") && u.contains(".mypinata.cloud/"))
+        || u.strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next())
+            .map(|host| host.ends_with(".mypinata.cloud"))
+            .unwrap_or(false)
 }
 
 fn is_clean_symbol(symbol: &str) -> bool {
@@ -838,7 +841,10 @@ impl SignalDetector {
         for ix in &tx.instructions {
             // 1. Direct Pump.fun buys touching a pending launch mint
             if let Some(buy) = parse_buy_ix(ix) {
-                if buy.venue == Venue::PumpFun && self.pending_launches.contains_key(&buy.mint) {
+                if buy.venue == Venue::PumpFun
+                    && !direct_handled_mints.contains(&buy.mint)
+                    && self.pending_launches.contains_key(&buy.mint)
+                {
                     direct_handled_mints.insert(buy.mint);
                     apply_pending_buy(buy.mint, buy.estimated_spend, &mut to_remove, out);
                     continue;
