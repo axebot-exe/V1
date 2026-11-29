@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { Snowflake, Upload, X } from '@/components/icons';
 import { Skeleton, cx } from '@/components/ui';
-import { computePaperEquitySol, usePaperBalance } from '@/lib/paper';
+import { computePaperEquitySol, readPaperResetAt, usePaperBalance } from '@/lib/paper';
 import { kolLabel, portfolioUsd, useCommand, useTerminal } from '@/lib/store';
 import { fmtSol, fmtUsd, tone } from '@/lib/format';
 import type { FeedEvent } from '@/lib/types';
@@ -113,7 +113,7 @@ export function OverviewView() {
   const paperBalanceAtRangeEndSol = useMemo(() => {
     if (rangeIncludesNow) return computePaperEquitySol(state, paperStartSol);
     const closedUpToEnd = state.closed
-      .filter((c) => c.id.startsWith('cl_paper_') && c.closedAt <= dateRange.end)
+      .filter((c) => c.id.startsWith('cl_paper_') && c.closedAt >= readPaperResetAt() && c.closedAt <= dateRange.end)
       .reduce((a, c) => a + (c.proceedsSol - c.entrySol), 0);
     return Math.max(0, paperStartSol + closedUpToEnd);
   }, [state, paperStartSol, dateRange.end, rangeIncludesNow]);
