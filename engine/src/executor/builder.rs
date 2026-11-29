@@ -602,7 +602,89 @@ impl TxBuilder {
                 Venue::RaydiumLaunchLab | Venue::RaydiumCpmm => self.programs.launchlab_program,
             };
             let is_non_sol_quote = trigger.quote_mint != WSOL_MINT;
-            let (quote_ata, should_unwrap_wsol) = if trigger.venue == Venue::PumpSwap && !is_non_sol_quote {
+            let option_b_leg1 = if is_non_sol_quote && self.programs.generic_quote_program != [0u8; 32] {
+                super::quote_pools::get_sol_quote_pool(&trigger.quote_mint)
+            } else {
+                None
+            };
+            let (quote_ata, wsol_ata_for_2hop, should_unwrap_wsol) = if let Some(ref leg1_pool) = option_b_leg1 {
+                // Option B — Full 2-Hop Atomic Buy:
+                //   1. Wrap SOL -> WSOL
+                //   2. CreateIdempotent(quote_ata)
+                //   3. Leg 1: PumpSwap::buy_exact_quote_in(buy_size, 1) on cached SOL/Quote pool -> deposits Quote into quote_ata
+                //   4. Leg 2 (below): whal-generic-quote OP_PUMPSWAP_DYNAMIC_BUY (0x02) reads live quote_ata.amount -> buys Target!
+                let w_ata = derive_associated_token_account(&p.hot_wallet, &WSOL_MINT, &SPL_TOKEN_PROGRAM_ID);
+                let q_ata = derive_associated_token_account(
+                    &p.hot_wallet,
+                    &trigger.quote_mint,
+                    &leg1_pool.quote_token_program,
+                );
+                ixs.push(InstructionSpec {
+                    label: "create_wsol_ata_idempotent",
+                    program_id: ASSOCIATED_TOKEN_PROGRAM_ID,
+                    accounts: vec![
+                        AccountMetaSpec { pubkey: p.hot_wallet, is_signer: true, is_writable: true },
+                        AccountMetaSpec { pubkey: w_ata, is_signer: false, is_writable: true },
+                        AccountMetaSpec { pubkey: p.hot_wallet, is_signer: false, is_writable: false },
+                        AccountMetaSpec { pubkey: WSOL_MINT, is_signer: false, is_writable: false },
+                        AccountMetaSpec { pubkey: SYSTEM_PROGRAM_ID, is_signer: false, is_writable: false },
+                        AccountMetaSpec { pubkey: SPL_TOKEN_PROGRAM_ID, is_signer: false, is_writable: false },
+                    ],
+                    data: vec![1u8],
+                });
+                let wrap_lamports = buy_size.saturating_add(buy_size / 50);
+                let mut xfer_data = Vec::with_capacity(12);
+                xfer_data.extend_from_slice(&2u32.to_le_bytes());
+                xfer_data.extend_from_slice(&wrap_lamports.to_le_bytes());
+                ixs.push(InstructionSpec {
+                    label: "transfer_sol_to_wsol_ata",
+                    program_id: SYSTEM_PROGRAM_ID,
+                    accounts: vec![
+                        AccountMetaSpec { pubkey: p.hot_wallet, is_signer: true, is_writable: true },
+                        AccountMetaSpec { pubkey: w_ata, is_signer: false, is_writable: true },
+                    ],
+                    data: xfer_data,
+                });
+                ixs.push(InstructionSpec {
+                    label: "sync_native_wsol",
+                    program_id: SPL_TOKEN_PROGRAM_ID,
+                    accounts: vec![AccountMetaSpec { pubkey: w_ata, is_signer: false, is_writable: true }],
+                    data: vec![17u8],
+                });
+                ixs.push(InstructionSpec {
+                    label: "create_quote_ata_idempotent_2hop",
+                    program_id: ASSOCIATED_TOKEN_PROGRAM_ID,
+                    accounts: vec![
+                        AccountMetaSpec { pubkey: p.hot_wallet, is_signer: true, is_writable: true },
+                        AccountMetaSpec { pubkey: q_ata, is_signer: false, is_writable: true },
+                        AccountMetaSpec { pubkey: p.hot_wallet, is_signer: false, is_writable: false },
+                        AccountMetaSpec { pubkey: trigger.quote_mint, is_signer: false, is_writable: false },
+                        AccountMetaSpec { pubkey: SYSTEM_PROGRAM_ID, is_signer: false, is_writable: false },
+                        AccountMetaSpec { pubkey: leg1_pool.quote_token_program, is_signer: false, is_writable: false },
+                    ],
+                    data: vec![1u8],
+                });
+                // Leg 1: PumpSwap buy_exact_quote_in(buy_size, 1) -> SOL to Quote
+                let mut leg1_data = Vec::with_capacity(24);
+                leg1_data.extend_from_slice(&[0xc6, 0x2e, 0x15, 0x52, 0xb4, 0xd9, 0xe8, 0x70]);
+                leg1_data.extend_from_slice(&buy_size.to_le_bytes());
+                leg1_data.extend_from_slice(&1u64.to_le_bytes());
+                let leg1_accs = build_venue_cpi_accounts(
+                    Venue::PumpSwap,
+                    &leg1_pool.dex_accounts,
+                    p.hot_wallet,
+                    q_ata,
+                    Some(w_ata),
+                    leg1_pool.quote_token_program,
+                );
+                ixs.push(InstructionSpec {
+                    label: "option_b_leg1_sol_to_quote",
+                    program_id: self.programs.pumpswap_program,
+                    accounts: leg1_accs,
+                    data: leg1_data,
+                });
+                (Some(q_ata), Some(w_ata), true)
+            } else if trigger.venue == Venue::PumpSwap && !is_non_sol_quote {
                 let ata = derive_associated_token_account(&p.hot_wallet, &WSOL_MINT, &SPL_TOKEN_PROGRAM_ID);
                 // 1. CreateIdempotent WSOL ATA
                 ixs.push(InstructionSpec {
@@ -641,9 +723,9 @@ impl TxBuilder {
                     ],
                     data: vec![17u8],
                 });
-                (Some(ata), true)
+                (Some(ata), Some(ata), true)
             } else if is_non_sol_quote {
-                // Option A: 1-hop buy directly from pre-funded non-SOL quote ATA (USDC / BONK / pumpCm / SPCXxc / NVDAVu).
+                // Option A fallback: 1-hop buy directly from pre-funded non-SOL quote ATA (USDC / BONK / pumpCm / SPCXxc / NVDAVu).
                 let quote_prog = trigger
                     .dex_accounts
                     .get(12)
@@ -651,9 +733,9 @@ impl TxBuilder {
                     .filter(|k| *k == TOKEN_2022_PROGRAM_ID || *k == SPL_TOKEN_PROGRAM_ID)
                     .unwrap_or(SPL_TOKEN_PROGRAM_ID);
                 let ata = derive_associated_token_account(&p.hot_wallet, &trigger.quote_mint, &quote_prog);
-                (Some(ata), false)
+                (Some(ata), None, false)
             } else {
-                (None, false)
+                (None, None, false)
             };
             let mut buy_data = Vec::with_capacity(24);
             if trigger.venue == Venue::PumpFun {
@@ -688,14 +770,33 @@ impl TxBuilder {
             } else {
                 cpi_accs
             };
-            ixs.push(InstructionSpec {
-                label: "direct_native_dex_buy",
-                program_id: target_prog,
-                accounts: native_accs,
-                data: buy_data,
-            });
+            if option_b_leg1.is_some() && trigger.venue == Venue::PumpSwap {
+                // Option B Leg 2: invoke Pinocchio `whal-generic-quote` OP_PUMPSWAP_DYNAMIC_BUY (0x02)
+                // which reads live `quote_ata` balance produced by Leg 1 and CPIs PumpSwap `buy_exact_quote_in`.
+                let mut dyn_data = Vec::with_capacity(17);
+                dyn_data.push(0x02); // OP_PUMPSWAP_DYNAMIC_BUY
+                dyn_data.extend_from_slice(&p.min_tokens_out.max(1).to_le_bytes());
+                dyn_data.extend_from_slice(&0u64.to_le_bytes()); // 0 = spend 100% of live Leg-1 quote output
+                let mut dyn_accs = Vec::with_capacity(native_accs.len() + 2);
+                dyn_accs.push(AccountMetaSpec { pubkey: self.programs.pumpswap_program, is_signer: false, is_writable: false });
+                dyn_accs.push(AccountMetaSpec { pubkey: quote_ata.unwrap_or([0u8; 32]), is_signer: false, is_writable: true });
+                dyn_accs.extend(native_accs);
+                ixs.push(InstructionSpec {
+                    label: "option_b_leg2_dynamic_quote_to_target",
+                    program_id: self.programs.generic_quote_program,
+                    accounts: dyn_accs,
+                    data: dyn_data,
+                });
+            } else {
+                ixs.push(InstructionSpec {
+                    label: "direct_native_dex_buy",
+                    program_id: target_prog,
+                    accounts: native_accs,
+                    data: buy_data,
+                });
+            }
             // Unwrap any unused WSOL headroom + reclaim rent back to hot_wallet atomically (never close non-SOL quote ATAs!)
-            if let Some(ata) = quote_ata.filter(|_| should_unwrap_wsol) {
+            if let Some(ata) = wsol_ata_for_2hop.filter(|_| should_unwrap_wsol) {
                 ixs.push(InstructionSpec {
                     label: "close_wsol_ata_unwrap",
                     program_id: SPL_TOKEN_PROGRAM_ID,

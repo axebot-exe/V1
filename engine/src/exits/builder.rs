@@ -81,7 +81,12 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
         // Pump.fun 2026 sell account layout: swap creator_vault(8) & token_program(9),
         // and strip buy-only global/user volume accumulators [12..14] so fee_config & fee_program sit at [12..14].
         let mut native_accs = p.cpi_accounts.clone();
-        let (sell_quote_ata, unwrap_wsol_after_sell) = if p.venue == Venue::PumpSwap {
+        let generic_quote_prog = std::env::var("WHAL_GENERIC_QUOTE_PROGRAM_ID")
+            .ok()
+            .and_then(|s| crate::ingest::pubkey_from_bs58(s.trim()).ok())
+            .unwrap_or([0u8; 32]);
+        let mut reverse_2hop: Option<(PubkeyBytes, PubkeyBytes, crate::executor::quote_pools::CachedQuotePool)> = None;
+        let (sell_wsol_ata, unwrap_wsol_after_sell) = if p.venue == Venue::PumpSwap {
             let quote_mint = native_accs.get(4).map(|a| a.pubkey).unwrap_or(WSOL_MINT);
             let quote_prog = native_accs
                 .get(12)
@@ -105,7 +110,30 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
             if native_accs.len() > 6 {
                 native_accs[6] = AccountMetaSpec { pubkey: ata, is_signer: false, is_writable: true };
             }
-            (Some(ata), quote_mint == WSOL_MINT)
+            if quote_mint != WSOL_MINT && generic_quote_prog != [0u8; 32] {
+                if let Some(leg2_pool) = crate::executor::quote_pools::get_sol_quote_pool(&quote_mint) {
+                    let w_ata = derive_associated_token_account(&p.hot_wallet, &WSOL_MINT, &SPL_TOKEN_PROGRAM_ID);
+                    ixs.push(InstructionSpec {
+                        label: "create_wsol_ata_for_2hop_sell",
+                        program_id: ASSOCIATED_TOKEN_PROGRAM_ID,
+                        accounts: vec![
+                            AccountMetaSpec { pubkey: p.hot_wallet, is_signer: true, is_writable: true },
+                            AccountMetaSpec { pubkey: w_ata, is_signer: false, is_writable: true },
+                            AccountMetaSpec { pubkey: p.hot_wallet, is_signer: false, is_writable: false },
+                            AccountMetaSpec { pubkey: WSOL_MINT, is_signer: false, is_writable: false },
+                            AccountMetaSpec { pubkey: SYSTEM_PROGRAM_ID, is_signer: false, is_writable: false },
+                            AccountMetaSpec { pubkey: SPL_TOKEN_PROGRAM_ID, is_signer: false, is_writable: false },
+                        ],
+                        data: vec![1u8],
+                    });
+                    reverse_2hop = Some((ata, w_ata, leg2_pool));
+                    (Some(w_ata), true)
+                } else {
+                    (None, false)
+                }
+            } else {
+                (Some(ata), quote_mint == WSOL_MINT)
+            }
         } else {
             (None, false)
         };
@@ -121,7 +149,33 @@ pub fn build_protected_sell_instructions(p: &SellTxParams) -> Vec<InstructionSpe
             accounts: native_accs,
             data: native_data,
         });
-        if let Some(ata) = sell_quote_ata.filter(|_| unwrap_wsol_after_sell) {
+        if let Some((q_ata, w_ata, leg2_pool)) = reverse_2hop {
+            // Option B Reverse Leg 2: whal-generic-quote OP_PUMPSWAP_DYNAMIC_SELL_LEG2 (0x03)
+            // Reads live Quote tokens received from Leg 1 and atomically sells Quote -> WSOL.
+            let mut dyn_data = Vec::with_capacity(17);
+            dyn_data.push(0x03); // OP_PUMPSWAP_DYNAMIC_SELL_LEG2
+            dyn_data.extend_from_slice(&1u64.to_le_bytes()); // min_sol_out
+            dyn_data.extend_from_slice(&0u64.to_le_bytes()); // 0 = sell 100% of live quote balance
+            let leg2_cpi = crate::executor::builder::build_venue_cpi_accounts(
+                Venue::PumpSwap,
+                &leg2_pool.dex_accounts,
+                p.hot_wallet,
+                q_ata,
+                Some(w_ata),
+                leg2_pool.quote_token_program,
+            );
+            let mut dyn_accs = Vec::with_capacity(leg2_cpi.len() + 2);
+            dyn_accs.push(AccountMetaSpec { pubkey: p.target_dex_program, is_signer: false, is_writable: false });
+            dyn_accs.push(AccountMetaSpec { pubkey: q_ata, is_signer: false, is_writable: true });
+            dyn_accs.extend(leg2_cpi);
+            ixs.push(InstructionSpec {
+                label: "option_b_leg2_quote_to_wsol_sell",
+                program_id: generic_quote_prog,
+                accounts: dyn_accs,
+                data: dyn_data,
+            });
+        }
+        if let Some(ata) = sell_wsol_ata.filter(|_| unwrap_wsol_after_sell) {
             // Unwrap WSOL proceeds back into native SOL in the hot wallet atomically (non-SOL quote proceeds stay in quote ATA)
             ixs.push(InstructionSpec {
                 label: "close_wsol_ata_unwrap_sell",

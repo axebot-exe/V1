@@ -274,6 +274,10 @@ fn parse_buy_ix(ix: &DecodedInstruction) -> Option<ParsedBuy> {
         } else {
             read_u64(&ix.data, 16)?
         };
+        // Passively cache SOL<->Quote PumpSwap pools for Option B 2-hop atomic routing (zero RPC).
+        if quote_mint == WSOL_MINT && ix.accounts.len() >= 17 {
+            crate::executor::quote_pools::record_sol_quote_pool(mint, &ix.accounts);
+        }
         return Some(ParsedBuy {
             venue: Venue::PumpSwap,
             mint,

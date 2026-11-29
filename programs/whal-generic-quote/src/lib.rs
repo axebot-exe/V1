@@ -30,6 +30,7 @@ extern crate std;
 
 pub mod generic_quote;
 pub mod launchlab;
+pub mod pumpswap;
 
 use pinocchio::{
     account_info::AccountInfo,
@@ -51,7 +52,12 @@ no_allocator!();
 nostd_panic_handler!();
 
 pub const OP_GENERIC_QUOTE_BUY: u8 = 0x01;
+/// Option B Leg 2 Buy: reads live `bot_quote_ata` balance post-Leg-1 and CPIs PumpSwap `buy_exact_quote_in`.
+pub const OP_PUMPSWAP_DYNAMIC_BUY: u8 = 0x02;
+/// Option B Leg 2 Sell: reads live `bot_quote_ata` balance post-Target-sell and CPIs PumpSwap `sell` (Quote -> WSOL).
+pub const OP_PUMPSWAP_DYNAMIC_SELL_LEG2: u8 = 0x03;
 pub const HEADER_LEN: usize = 28;
+pub const PUMPSWAP_OP_LEN: usize = 17;
 pub const FLAG_CAP_QUOTE_IN: u8 = 1 << 0;
 
 /// Resolves the quote amount to spend from the live post-Meteora balance.
@@ -81,6 +87,38 @@ pub fn process_instruction(
     accounts: &[AccountInfo],
     instruction_data: &[u8],
 ) -> ProgramResult {
+    if instruction_data.is_empty() {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+
+    // Option B: Dynamic 2-Hop PumpSwap Leg 2 (0x02 = Quote->Target buy, 0x03 = Quote->WSOL sell)
+    // Accounts: [pumpswap_program(0), bot_quote_ata(1), ...pumpswap_cpi_accounts(2..)]
+    // Data (17B): [op (1B) | min_out (u64 LE) | max_quote_in (u64 LE, 0 = spend/sell 100%)]
+    if instruction_data[0] == OP_PUMPSWAP_DYNAMIC_BUY
+        || instruction_data[0] == OP_PUMPSWAP_DYNAMIC_SELL_LEG2
+    {
+        if instruction_data.len() != PUMPSWAP_OP_LEN {
+            return Err(ProgramError::InvalidInstructionData);
+        }
+        if accounts.len() < 3 {
+            return Err(ProgramError::NotEnoughAccountKeys);
+        }
+        let pumpswap_program = &accounts[0];
+        let bot_quote_ata = &accounts[1];
+        let cpi_accounts = &accounts[2..];
+
+        let live_quote_balance = generic_quote::read_token_amount(bot_quote_ata)?;
+        let min_out = generic_quote::read_u64_le(instruction_data, 1)?;
+        let max_quote_in = generic_quote::read_u64_le(instruction_data, 9)?;
+        let amount_in = resolve_quote_amount(live_quote_balance, max_quote_in, max_quote_in > 0)?;
+
+        return if instruction_data[0] == OP_PUMPSWAP_DYNAMIC_BUY {
+            pumpswap::invoke_buy_exact_quote_in(pumpswap_program, cpi_accounts, amount_in, min_out)
+        } else {
+            pumpswap::invoke_sell(pumpswap_program, cpi_accounts, amount_in, min_out)
+        };
+    }
+
     if instruction_data.len() < HEADER_LEN || instruction_data[0] != OP_GENERIC_QUOTE_BUY {
         return Err(ProgramError::InvalidInstructionData);
     }
@@ -167,5 +205,14 @@ mod tests {
         let buy = launchlab::encode_buy_exact_in(5_000_000, 10_000, 0);
         assert_eq!(&buy[0..8], &launchlab::DISC_LAUNCHLAB_BUY_EXACT_IN);
         assert_eq!(u64::from_le_bytes(buy[8..16].try_into().unwrap()), 5_000_000);
+
+        let ps_buy = pumpswap::encode_2arg(&pumpswap::DISC_PUMPSWAP_BUY_EXACT_QUOTE_IN, 999_000, 123);
+        assert_eq!(&ps_buy[0..8], &pumpswap::DISC_PUMPSWAP_BUY_EXACT_QUOTE_IN);
+        assert_eq!(u64::from_le_bytes(ps_buy[8..16].try_into().unwrap()), 999_000);
+        assert_eq!(u64::from_le_bytes(ps_buy[16..24].try_into().unwrap()), 123);
+
+        let ps_sell = pumpswap::encode_2arg(&pumpswap::DISC_PUMPSWAP_SELL, 888_000, 1);
+        assert_eq!(&ps_sell[0..8], &pumpswap::DISC_PUMPSWAP_SELL);
+        assert_eq!(u64::from_le_bytes(ps_sell[8..16].try_into().unwrap()), 888_000);
     }
 }

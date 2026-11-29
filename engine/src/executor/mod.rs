@@ -3,6 +3,7 @@
 pub mod builder;
 pub mod landers;
 pub mod nonce;
+pub mod quote_pools;
 pub mod telemetry;
 pub mod wire;
 
