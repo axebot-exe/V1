@@ -248,6 +248,7 @@ pub struct ShredStreamIngestor {
     telemetry: Option<TelemetryEmitter>,
     latest_slot: Arc<AtomicU64>,
     dev_dump_watcher: std::sync::RwLock<Option<(Arc<crate::exits::ExitEngine>, mpsc::Sender<PubkeyBytes>)>>,
+    shadow_dev_dump_watcher: std::sync::RwLock<Option<(Arc<crate::exits::ExitEngine>, mpsc::Sender<PubkeyBytes>)>>,
 }
 
 impl ShredStreamIngestor {
@@ -264,6 +265,7 @@ impl ShredStreamIngestor {
             telemetry,
             latest_slot: Arc::new(AtomicU64::new(0)),
             dev_dump_watcher: std::sync::RwLock::new(None),
+            shadow_dev_dump_watcher: std::sync::RwLock::new(None),
         }
     }
 
@@ -273,6 +275,16 @@ impl ShredStreamIngestor {
         tx: mpsc::Sender<PubkeyBytes>,
     ) {
         if let Ok(mut g) = self.dev_dump_watcher.write() {
+            *g = Some((exits, tx));
+        }
+    }
+
+    pub fn set_shadow_dev_dump_watcher(
+        &self,
+        exits: Arc<crate::exits::ExitEngine>,
+        tx: mpsc::Sender<PubkeyBytes>,
+    ) {
+        if let Ok(mut g) = self.shadow_dev_dump_watcher.write() {
             *g = Some((exits, tx));
         }
     }
@@ -325,6 +337,62 @@ impl ShredStreamIngestor {
                             });
                             // For opaque router txs, require a CloseAccount (opcode 9) OR non-KOL dev creator
                             // so KOLs scaling into a position via Axiom/Photon/Padre never trigger false panic-dumps.
+                            let has_close_account = tx.instructions.iter().any(|ix| {
+                                (ix.program_id == crate::executor::SPL_TOKEN_PROGRAM_ID
+                                    || ix.program_id == crate::executor::TOKEN_2022_PROGRAM_ID)
+                                    && ix.data.len() == 1
+                                    && ix.data[0] == 9
+                            });
+                            let is_router_sell = !is_direct_sell
+                                && !is_known_buy
+                                && (pos.kol_id.is_none() || has_close_account)
+                                && tx.slot > pos.opened_slot.saturating_add(1)
+                                && tx.instructions.iter().any(|ix| {
+                                    ix.accounts.contains(&pos.mint)
+                                        && (ix.accounts.contains(&super::detector::PUMPFUN_PROGRAM_ID)
+                                            || ix.accounts.contains(&super::detector::PUMPSWAP_PROGRAM_ID))
+                                });
+                            if is_direct_sell || is_router_sell {
+                                let _ = dump_tx.try_send(pos.mint);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Isolated Shadow-mode 0-block Dev-Dump / KOL-Sell watcher (O(1) no-op in RUNNING when shadow has 0 positions).
+        if let Ok(guard) = self.shadow_dev_dump_watcher.read() {
+            if let Some((exits, dump_tx)) = guard.as_ref() {
+                if exits.has_open_positions() {
+                    const DISC_SELL: [u8; 8] = [0x33, 0xe6, 0x85, 0xa4, 0x01, 0x7f, 0x83, 0xad];
+                    const DISC_SELL_V2: [u8; 8] = [0x5d, 0xf6, 0x82, 0x3c, 0xe7, 0xe9, 0x40, 0xb2];
+                    const DISC_SELL_V3: [u8; 8] = [0x1c, 0x92, 0xde, 0x77, 0x26, 0xc4, 0x69, 0xd5];
+                    for signer in &tx.signers {
+                        for pos in exits.find_by_creator(signer) {
+                            let is_direct_sell = tx.instructions.iter().any(|ix| {
+                                (ix.program_id == super::detector::PUMPFUN_PROGRAM_ID
+                                    || ix.program_id == super::detector::PUMPSWAP_PROGRAM_ID)
+                                    && ix.accounts.contains(&pos.mint)
+                                    && ix.data.len() >= 8
+                                    && matches!(
+                                        &ix.data[0..8],
+                                        d if d == DISC_SELL || d == DISC_SELL_V2 || d == DISC_SELL_V3
+                                    )
+                            });
+                            let is_known_buy = tx.instructions.iter().any(|ix| {
+                                ix.data.len() >= 8
+                                    && matches!(
+                                        &ix.data[0..8],
+                                        d if d == super::detector::DISC_PUMPFUN_BUY
+                                            || d == super::detector::DISC_PUMPFUN_BUY_V2
+                                            || d == super::detector::DISC_PUMPFUN_BUY_V3
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_SOL_IN
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_SOL_IN_V2
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_SOL_IN_V3
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_QUOTE_IN_V2
+                                            || d == super::detector::DISC_PUMPFUN_BUY_EXACT_QUOTE_IN_V3
+                                    )
+                            });
                             let has_close_account = tx.instructions.iter().any(|ix| {
                                 (ix.program_id == crate::executor::SPL_TOKEN_PROGRAM_ID
                                     || ix.program_id == crate::executor::TOKEN_2022_PROGRAM_ID)

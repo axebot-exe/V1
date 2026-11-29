@@ -12,7 +12,7 @@ export type TelemetryEvent =
   | { type: 'kol_shred_detected'; ts: number; slot: number; kolId: string | null; mint: string; symbol: string; venue: FeedEvent['venue'] }
   | { type: 'burst_dispatched'; ts: number; burst: FeedEvent }
   | { type: 'tx_landed'; ts: number; burstId: string; slot: number; outcome: FeedEvent['outcome']; lander: FeedEvent['winner']; signature: string | null }
-  | { type: 'position_updated'; ts: number; positions: Position[]; closed?: ClosedPosition }
+  | { type: 'position_updated'; ts: number; positions: Position[]; closed?: ClosedPosition; paper?: boolean }
   | { type: 'sweep_executed'; ts: number; sweep: Sweep }
   | { type: 'treasury_updated'; ts: number; sweeps: Sweep[]; inventory: InventoryItem[]; rent: RentStats }
   | { type: 'circuit_breaker_tripped'; ts: number; breaker: 'hourly_burn' | 'hot_wallet_ceiling' | 'engine_disconnected' | 'manual'; reason: string }

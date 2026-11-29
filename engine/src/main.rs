@@ -449,6 +449,7 @@ struct BridgeContext {
     engine_status: Arc<RwLock<String>>,
     executor: Arc<ExecutorService>,
     exit_engine: Arc<ExitEngine>,
+    shadow_trader: Arc<whal_engine::safety::ShadowTrader>,
     breakers: Arc<SafetyCircuitBreakers>,
     watchlist: WatchlistCache,
     detector: Arc<SignalDetector>,
@@ -584,6 +585,7 @@ async fn connect_bridge_once(
                             "config.apply" => {
                                 apply_bridge_config(&cmd, &ctx.executor, &ctx.rpc_url, ctx.default_hot_wallet);
                                 apply_bridge_exits(&cmd, &ctx.exit_engine);
+                                apply_bridge_exits(&cmd, &ctx.shadow_trader.exits());
                                 apply_bridge_launch_filter(&cmd, &ctx.detector);
                                 (true, None)
                             }
@@ -722,7 +724,15 @@ async fn connect_bridge_once(
                                 let mint_str = cmd.get("mint").and_then(|v| v.as_str()).unwrap_or("");
                                 let pct = cmd.get("pct").and_then(|v| v.as_u64()).unwrap_or(100).clamp(1, 100);
                                 let close_on_full = cmd.get("closeAccount").and_then(|v| v.as_bool()).unwrap_or(true);
+                                let is_paper_sell = cmd.get("paper").and_then(|v| v.as_bool()).unwrap_or(false);
                                 match pubkey_from_bs58(mint_str) {
+                                    Ok(mint_pk) if is_paper_sell => {
+                                        if ctx.shadow_trader.manual_sell(mint_pk, pct as u8) {
+                                            (true, None)
+                                        } else {
+                                            (false, Some("No open shadow position for mint".into()))
+                                        }
+                                    }
                                     Ok(mint_pk) => match ctx.exit_engine.get_position(&mint_pk) {
                                         Some(pos) => {
                                             let progs = ctx.executor.programs();
@@ -971,6 +981,28 @@ async fn main() {
         signer.clone(),
         Some(exit_engine.clone()),
     ));
+    // Isolated Rust-Native Shadow (Paper) Trader — active ONLY when status == SHADOW, zero impact on RUNNING.
+    let shadow_exits = Arc::new(ExitEngine::new(ExitPolicy::default()));
+    let shadow_trader = Arc::new(whal_engine::safety::ShadowTrader::new(
+        shadow_exits.clone(),
+        rpc_url.clone(),
+        outbound_tx.clone(),
+        ingest.shredstream.clone(),
+        executor.clone(),
+    ));
+    executor.set_shadow_trader(shadow_trader.clone());
+    tokio::spawn(shadow_trader.clone().run_monitor_loop());
+    {
+        let (shadow_dump_tx, mut shadow_dump_rx) = tokio::sync::mpsc::channel::<PubkeyBytes>(32);
+        ingest.shredstream.set_shadow_dev_dump_watcher(shadow_exits, shadow_dump_tx);
+        let st_dump = shadow_trader.clone();
+        tokio::spawn(async move {
+            while let Some(mint) = shadow_dump_rx.recv().await {
+                st_dump.on_dev_dump(mint);
+            }
+        });
+    }
+
     let _nonce_sync_handle = executor.nonce_pool().spawn_rpc_sync(rpc_url.clone(), 4);
     let _keepalive_handle = executor.clone().spawn_keepalive();
     let _exec_handle = executor.clone().spawn(ingest.bus.subscribe());
@@ -1667,6 +1699,7 @@ async fn main() {
         engine_status,
         executor,
         exit_engine,
+        shadow_trader,
         breakers,
         watchlist: ingest.watchlist.clone(),
         detector: ingest.detector.clone(),

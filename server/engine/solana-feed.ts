@@ -1523,11 +1523,16 @@ export class SolanaLiveFeed {
     }
   }
 
+  private get rustDrivesPaper(): boolean {
+    return this.cp.engineSource === 'bridge' && this.cp.engineStatus === 'SHADOW';
+  }
+
   private listPaperPositions(): Position[] {
     return [...this.paper.values()].map((e) => e.pos);
   }
 
   private openPaperPosition(ev: FeedEvent, desiredBuySol: number, vSol?: number, vTokens?: number, ws?: WebSocket, bondingCurveKey?: string, overrideEntryPrice?: number, creator?: string) {
+    if (this.rustDrivesPaper) return;
     const cfg = this.cp.configState().config;
     const buySol = Math.max(0.01, Math.min(100, desiredBuySol || cfg.strategy.default_buy_sol || 1));
     const buyFeeSol = this.cp.estimateExecutionFeeSol();
@@ -1597,7 +1602,7 @@ export class SolanaLiveFeed {
 
   /** Sub-second on-chain Pump.fun bonding-curve reader via batch getMultipleAccounts (commitment: processed). */
   private async pollBondingCurvesOnChain() {
-    if (this.cp.engineStatus !== 'SHADOW' || this.inFlightCurvePoll) return;
+    if (this.cp.engineStatus !== 'SHADOW' || this.rustDrivesPaper || this.inFlightCurvePoll) return;
     const targets: { mint: string; curve: string }[] = [];
     for (const [mint, e] of this.paper.entries()) {
       if (e.bondingCurveKey && e.pos.venue === 'Pump.fun' && e.bondingCurveKey !== mint) {
@@ -1686,7 +1691,7 @@ export class SolanaLiveFeed {
   }
 
   private async pollPaperPricesFromDexScreener() {
-    if (this.cp.engineStatus !== 'SHADOW') return;
+    if (this.cp.engineStatus !== 'SHADOW' || this.rustDrivesPaper) return;
     // Only poll DexScreener for mints WITHOUT an active on-chain bondingCurveKey (prevents stale DexScreener cache from flickering against live RPC!).
     const fallbackMints: string[] = [];
     for (const [mint, e] of this.paper.entries()) {
@@ -1864,7 +1869,7 @@ export class SolanaLiveFeed {
   }
 
   private sweepExpiredPaperPositions() {
-    if (this.cp.engineStatus !== 'SHADOW') return;
+    if (this.cp.engineStatus !== 'SHADOW' || this.rustDrivesPaper) return;
     const now = Date.now();
     const exits = this.cp.configState().config.exits;
     for (const [mint, entry] of this.paper.entries()) {

@@ -333,6 +333,41 @@ export class ControlPlane extends EventEmitter {
         if (e.signature) this.db.raw.prepare('UPDATE bursts SET winning_sig = ? WHERE id = ?').run(e.signature, e.burstId);
         break;
       case 'position_updated': {
+        if (e.paper) {
+          const livePositions = r.positions.filter((p) => !p.id.startsWith('paper_'));
+          const prevPaper = r.positions.filter((p) => p.id.startsWith('paper_'));
+          const enrichedPaper = e.positions.map((p) => {
+            const match = r.feed.find((f) => f.mint === p.mint && f.symbol && f.symbol !== 'TOKEN' && !p.mint.startsWith(f.symbol));
+            const prev = prevPaper.find((x) => x.mint === p.mint);
+            return {
+              ...p,
+              symbol: match?.symbol ?? prev?.symbol ?? p.symbol,
+              image: p.image ?? prev?.image ?? match?.image,
+            };
+          });
+          let closed: ClosedPosition | undefined;
+          if (e.closed) {
+            const match = r.feed.find((f) => f.mint === e.closed!.mint && f.symbol && f.symbol !== 'TOKEN' && !e.closed!.mint.startsWith(f.symbol));
+            const prev = prevPaper.find((x) => x.mint === e.closed!.mint);
+            closed = {
+              ...e.closed,
+              symbol: match?.symbol ?? prev?.symbol ?? e.closed.symbol,
+              image: e.closed.image ?? prev?.image ?? match?.image,
+              solUsd: e.closed.solUsd || r.balances.solUsd || this.liveBalances.solUsd || 0,
+            };
+            r.closed = [closed, ...r.closed].slice(0, 5000);
+            this.db.insertClosed(closed);
+            void this.resolveClosedLandingSlot(closed.id, closed.mint, closed.buySlot ?? null);
+            this.cloud?.syncClosed(closed);
+            this.recordPaperKolOutcome(closed);
+            const net = closed.proceedsSol - closed.entrySol;
+            r.session = { ...r.session, realizedSol: +(r.session.realizedSol + net).toFixed(6) };
+          }
+          r.positions = [...livePositions, ...enrichedPaper];
+          this.publish({ ...e, positions: r.positions, closed });
+          if (closed) this.publish({ type: 'session_updated', ts: Date.now(), session: r.session });
+          return;
+        }
         const prevLive = r.positions.filter((p) => !p.id.startsWith('paper_'));
         const paperPositions = r.positions.filter((p) => p.id.startsWith('paper_'));
         const enriched = e.positions.map((p) => {
@@ -733,6 +768,15 @@ export class ControlPlane extends EventEmitter {
       ?? r.positions.find((p) => p.mint === mint);
     if (!pos) throw new HttpError(404, 'No open position for that mint');
     if (pos.id.startsWith('paper_')) {
+      if (this.engineSource === 'bridge' && this.engineStatus === 'SHADOW') {
+        try {
+          await this.engine.command({ type: 'sell', mint, pct, paper: true });
+          this.db.audit({ ...a, action: 'position.sell', target: mint, detail: { pct, paper: true, rustShadow: true } });
+          return { accepted: true, mint, pct };
+        } catch {
+          // Fallback to local Node.js paper sell if position originated before Rust ShadowTrader took over.
+        }
+      }
       const sellTokens = pos.tokens * (pct / 100);
       const sellFeeSol = this.estimateExecutionFeeSol();
       // Exact constant-product AMM sell impact (assuming ~35 SOL curve depth) + Pump.fun 1% protocol fee + SWQoS/priority fees

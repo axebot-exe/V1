@@ -24,7 +24,7 @@ export interface BridgeTriggerPayload {
 export type EngineCommand =
   | { type: 'control'; status: 'RUNNING' | 'PAUSED' | 'SHADOW' }
   | { type: 'kill'; reason: string }
-  | { type: 'sell'; mint: string; pct: SellPct }
+  | { type: 'sell'; mint: string; pct: SellPct; paper?: boolean }
   | { type: 'config.apply'; version: number; config: BotConfig }
   | { type: 'kol.upsert'; kol: Kol }
   | { type: 'kol.remove'; id: string }

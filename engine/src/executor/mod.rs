@@ -48,6 +48,7 @@ pub struct ExecutorService {
     paused: Arc<AtomicBool>,
     telemetry_tx: mpsc::Sender<ExecutorTelemetryEvent>,
     exit_engine: Option<Arc<crate::exits::ExitEngine>>,
+    shadow_trader: RwLock<Option<Arc<crate::safety::ShadowTrader>>>,
     recent_buy_mints: dashmap::DashMap<PubkeyBytes, u64>,
 }
 
@@ -78,6 +79,7 @@ impl ExecutorService {
             paused: Arc::new(AtomicBool::new(true)),
             telemetry_tx,
             exit_engine,
+            shadow_trader: RwLock::new(None),
             recent_buy_mints: dashmap::DashMap::new(),
         }
     }
@@ -96,6 +98,16 @@ impl ExecutorService {
 
     pub fn hot_wallet(&self) -> PubkeyBytes {
         self.cfg.read().map(|c| c.hot_wallet).unwrap_or([0u8; 32])
+    }
+
+    pub fn runtime_config(&self) -> ExecutorRuntimeConfig {
+        self.cfg.read().expect("executor config lock").clone()
+    }
+
+    pub fn set_shadow_trader(&self, trader: Arc<crate::safety::ShadowTrader>) {
+        if let Ok(mut g) = self.shadow_trader.write() {
+            *g = Some(trader);
+        }
     }
 
     /// Pre-warms HTTP/TCP/TLS connections to all enabled SWQoS landers every 5s
@@ -359,6 +371,13 @@ impl ExecutorService {
         };
 
         let summary = self.fanout.fan_out(trigger.trigger_slot, variants, shadow).await;
+        if shadow {
+            if let Ok(g) = self.shadow_trader.read() {
+                if let Some(st) = g.as_ref() {
+                    st.on_shadow_trigger(trigger.clone(), cfg.clone(), summary.total_sent);
+                }
+            }
+        }
         let outcome = if shadow {
             "shadow"
         } else if summary.winner.is_some() {
