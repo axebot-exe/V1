@@ -948,8 +948,24 @@ impl SignalDetector {
                         .map(|s| tx.slot > (*s).saturating_add(5))
                         .unwrap_or(false);
                     let is_fee_sweeper = self.fee_sweepers.contains(&kol.pubkey);
+                    // For direct Pump.fun buys, enforce >= 0.5 SOL dev spend.
+                    // For router/Jupiter MultiHop buys (where estimated_kol_spend defaults to our buy_size_lamports),
+                    // check any top-level SystemProgram::Transfer (opcode 2) if present, else allow WSOL/MultiHop buybacks.
+                    let sys_transfer_max: u64 = tx
+                        .instructions
+                        .iter()
+                        .filter(|ix| ix.program_id == SYSTEM_PROGRAM_ID && ix.data.len() >= 12 && ix.data[0..4] == [2, 0, 0, 0])
+                        .filter_map(|ix| read_u64(&ix.data, 4))
+                        .max()
+                        .unwrap_or(0);
                     let spend_ok = match &ev.kind {
-                        TriggerKind::KolBuy { estimated_kol_spend, .. } => *estimated_kol_spend >= 500_000_000,
+                        TriggerKind::KolBuy { estimated_kol_spend, buy_size_lamports, .. } => {
+                            if *estimated_kol_spend == *buy_size_lamports {
+                                sys_transfer_max == 0 || sys_transfer_max >= 500_000_000
+                            } else {
+                                *estimated_kol_spend >= 500_000_000 || sys_transfer_max >= 500_000_000
+                            }
+                        }
                         _ => false,
                     };
                     if (is_own_token_later || is_fee_sweeper) && spend_ok {

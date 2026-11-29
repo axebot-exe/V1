@@ -10,9 +10,11 @@ import type { ClosedPosition, FeedEvent, Position, TerminalState } from '@/lib/t
 import { LANDER_NAME, NumCell, PctChip, REVERT_META, RTd, RTh, RevertBar, StatusChip, TokenCell, VENUE_SHORT } from './shared';
 
 const at = (s: TerminalState, kolId: string | null) => (
-  kolId
-    ? <Link href={`/watchlist#${encodeURIComponent(kolId)}`} className="font-medium text-accent hover:underline">@{kolLabel(s, kolId)}</Link>
-    : <span className="text-sky-300">new launch</span>
+  kolId === 'creator_buyback'
+    ? <span className="font-medium text-amber-300">dev buyback</span>
+    : kolId
+      ? <Link href={`/watchlist#${encodeURIComponent(kolId)}`} className="font-medium text-accent hover:underline">@{kolLabel(s, kolId)}</Link>
+      : <span className="text-sky-300">new launch</span>
 );
 const usd = (sol: number, px: number, sign = false) => fmtUsd(sol * px, sign);
 

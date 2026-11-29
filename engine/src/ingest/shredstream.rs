@@ -577,7 +577,14 @@ where
                 }
             }
             if !keep {
-                continue;
+                // Also capture PumpSwap creator-fee sweeps (`collect_coin_creator_fee`) even after restarts (~10ns check).
+                let is_pumpswap_fee_sweep = msg.instructions().iter().any(|ix| {
+                    ix.data.len() >= 8
+                        && ix.data[0..8] == super::detector::DISC_COLLECT_COIN_CREATOR_FEE
+                });
+                if !is_pumpswap_fee_sweep {
+                    continue;
+                }
             }
             let mut signature = [0u8; 64];
             if let Some(sig) = tx.signatures.first() {
