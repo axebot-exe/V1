@@ -95,10 +95,10 @@ function computeStats(rows: ClosedPosition[]): TradeStats {
       grossLoss += Math.abs(pnl);
       lossPctSum += pct;
     }
-    if (r.kolId) {
+    if (r.kolId && r.kolId !== 'creator_buyback') {
       kolTrades++;
       kolNetSol += pnl;
-    } else {
+    } else if (!r.kolId) {
       launchTrades++;
       launchNetSol += pnl;
     }
@@ -257,15 +257,16 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
     });
   }
 
-  // Rule 3: Live vs Paper Expectancy gap on Launches
-  if (cfg.strategy.modes.pumpfun_create_snipe && paperRecent100.launchTrades >= 20 && paperRecent100.expectancySol < (buyTipSol + sellTipSol)) {
+  // Rule 3: Live vs Paper Expectancy gap on Launches (Launch-only EV)
+  const launchEv = paperRecent100.launchTrades > 0 ? +(paperRecent100.launchNetSol / paperRecent100.launchTrades).toFixed(5) : 0;
+  if (cfg.strategy.modes.pumpfun_create_snipe && paperRecent100.launchTrades >= 20 && launchEv < (buyTipSol + sellTipSol)) {
     findings.push({
       id: 'launch_ev_thin',
       severity: 'warn',
       category: 'Launch Filter',
       impactScore: 9,
-      title: `Recent Launch EV (${paperRecent100.expectancySol >= 0 ? '+' : ''}${paperRecent100.expectancySol} SOL/trade) is below live tip cost`,
-      evidence: `Last ${paperRecent100.launchTrades} Paper launches netted ${paperRecent100.launchNetSol >= 0 ? '+' : ''}${paperRecent100.launchNetSol} SOL (${paperRecent100.winRatePct}% WR) vs ${(buyTipSol + sellTipSol).toFixed(4)} SOL round-trip live tips.`,
+      title: `Recent Launch EV (${launchEv >= 0 ? '+' : ''}${launchEv} SOL/trade) is below live tip cost`,
+      evidence: `Last ${paperRecent100.launchTrades} Paper launches netted ${paperRecent100.launchNetSol >= 0 ? '+' : ''}${paperRecent100.launchNetSol} SOL vs ${(buyTipSol + sellTipSol).toFixed(4)} SOL round-trip live tips.`,
       action: 'Run CreateV2 snipes selectively during peak US/EU hours (13:00–22:00 UTC) and rely on KOL Backruns during quiet overnight hours.',
     });
   }

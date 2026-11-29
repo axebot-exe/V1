@@ -48,9 +48,9 @@ export function routes(env: Env, db: Db, cp: ControlPlane): Route[] {
     { method: 'GET', path: '/api/state', auth: true, limit: 'read', handler: () => cp.snapshot() },
     { method: 'GET', path: '/api/observer/report', auth: true, limit: 'read', handler: () => buildObserverReport(cp, db) },
     { method: 'POST', path: '/api/observer/agent', auth: true, limit: 'write', handler: (c) => {
-      const payload = (c.body && typeof c.body === 'object') ? c.body : {};
+      const payload = parse(z.record(z.string(), z.unknown()), c.body);
       const serialized = JSON.stringify(payload);
-      if (serialized.length > 32_768) return { ok: false, error: 'Payload too large' };
+      if (serialized.length > 32_768) throw new HttpError(413, 'Payload too large');
       db.setMeta('vps_agent_status', serialized);
       return { ok: true, updatedAt: Date.now() };
     } },

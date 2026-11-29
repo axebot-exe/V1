@@ -7,7 +7,7 @@ Design principles:
 - Runs in a separate OS process on the Amsterdam VPS (0.0 ms latency impact on whal-engine).
 - NEVER modifies any config or KOL when engine.status != 'SHADOW' (strictly read-only watchdog in RUNNING/PAUSED).
 - NEVER switches SHADOW -> RUNNING or touches private keys or code.
-- Pure statistical math ($0/mo, deterministic A/B evaluation + automatic rollback on worse expectancy).
+- Pure statistical math ($0/mo, capital-weighted ROI % A/B evaluation + automatic single-key rollback).
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ POLL_SECS = int(os.environ.get("WHAL_AGENT_POLL_SECS", "60"))
 EXPERIMENT_TRADES = int(os.environ.get("WHAL_AGENT_EXP_TRADES", "25"))
 BASELINE_TRADES = int(os.environ.get("WHAL_AGENT_BASELINE_TRADES", "25"))
 COOLDOWN_SECS = int(os.environ.get("WHAL_AGENT_COOLDOWN_SECS", "7200"))  # 2h cooldown after rollback
+EXPERIMENT_TIMEOUT_SECS = int(os.environ.get("WHAL_AGENT_EXP_TIMEOUT_SECS", "21600"))  # 6h max stall
 RESTART_COOLDOWN_SECS = 180
 
 # Hard safety guardrails for SHADOW auto-tuning
@@ -65,6 +66,13 @@ def save_state(state: dict[str, Any]) -> None:
     tmp = STATE_PATH.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
     tmp.replace(STATE_PATH)
+
+
+def set_nested(obj: dict[str, Any], path: list[str], value: Any) -> None:
+    cur = obj
+    for key in path[:-1]:
+        cur = cur[key]
+    cur[path[-1]] = value
 
 
 class ApiClient:
@@ -123,7 +131,8 @@ def check_services_health(state: dict[str, Any]) -> dict[str, str]:
         except Exception as e:
             st = f"err:{e}"
         statuses[svc] = st
-        if st != "active":
+        # Only restart genuinely stopped/failed units; never interrupt activating/reloading units.
+        if st in ("inactive", "failed", "deactivating"):
             last_restart = float(state.get("restarts", {}).get(svc, 0))
             if now - last_restart >= RESTART_COOLDOWN_SECS:
                 log(f"WATCHDOG: {svc} is '{st}' -> restarting via systemctl")
@@ -145,10 +154,13 @@ def compute_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     if n == 0:
         return {
             "trades": 0, "wins": 0, "losses": 0, "winRatePct": 0.0,
-            "netSol": 0.0, "expectancySol": 0.0, "profitFactor": 0.0,
+            "totalEntrySol": 0.0, "netSol": 0.0, "roiPct": 0.0,
+            "grossWin": 0.0, "grossLoss": 0.0,
+            "expectancySol": 0.0, "profitFactor": 0.0,
             "byMode": {}, "byReason": {}, "byKol": {},
         }
     wins = 0
+    total_entry = 0.0
     net_sol = 0.0
     gross_win = 0.0
     gross_loss = 0.0
@@ -157,11 +169,12 @@ def compute_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     by_kol: dict[str, dict[str, Any]] = defaultdict(lambda: {"trades": 0, "wins": 0, "netSol": 0.0})
 
     for t in trades:
-        ent = float(t.get("entrySol") or 0.0)
+        ent = max(float(t.get("entrySol") or 0.0), 0.0)
         proc = float(t.get("proceedsSol") or 0.0)
         pnl = proc - ent
         w = 1 if pnl > 0 else 0
         wins += w
+        total_entry += ent
         net_sol += pnl
         if pnl > 0:
             gross_win += pnl
@@ -188,12 +201,17 @@ def compute_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
         by_reason[rsn]["netSol"] = round(by_reason[rsn]["netSol"] + pnl, 6)
 
     pf = round(gross_win / gross_loss, 2) if gross_loss > 0 else (99.0 if gross_win > 0 else 0.0)
+    roi_pct = round((net_sol / total_entry) * 100.0, 2) if total_entry > 0 else 0.0
     return {
         "trades": n,
         "wins": wins,
         "losses": n - wins,
         "winRatePct": round(wins * 100.0 / n, 1),
+        "totalEntrySol": round(total_entry, 5),
         "netSol": round(net_sol, 5),
+        "roiPct": roi_pct,
+        "grossWin": round(gross_win, 5),
+        "grossLoss": round(gross_loss, 5),
         "expectancySol": round(net_sol / n, 6),
         "profitFactor": pf,
         "byMode": dict(by_mode),
@@ -203,12 +221,17 @@ def compute_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def trades_since(closed_paper: list[dict[str, Any]], marker_id: str | None, since_ts_ms: int) -> list[dict[str, Any]]:
+    """Collect trades opened AND closed after the anchor/experiment start."""
     out: list[dict[str, Any]] = []
     for c in closed_paper:
         if marker_id and c.get("id") == marker_id:
             break
         if int(c.get("closedAt") or 0) < since_ts_ms:
             break
+        # Skip trades that were already open before this baseline/experiment started.
+        opened_at = int(c.get("openedAt") or 0)
+        if opened_at > 0 and opened_at < since_ts_ms:
+            continue
         out.append(c)
     return out
 
@@ -222,6 +245,21 @@ def set_cooldown(state: dict[str, Any], knob: str) -> None:
     state.setdefault("cooldowns", {})[knob] = time.time() + COOLDOWN_SECS
 
 
+def count_active_sources(cfg: dict[str, Any], kols: list[dict[str, Any]]) -> int:
+    modes = cfg.get("strategy", {}).get("modes", {})
+    enabled_kols = [k for k in kols if k.get("enabled")]
+    sources = 0
+    if modes.get("pumpfun_create_snipe"):
+        sources += 1
+    if modes.get("generic_quote_snipe"):
+        sources += 1
+    if modes.get("creator_buyback"):
+        sources += 1
+    if modes.get("kol_backrun") and len(enabled_kols) >= 1:
+        sources += 1
+    return sources
+
+
 def propose_experiment(
     state: dict[str, Any],
     cfg: dict[str, Any],
@@ -231,6 +269,7 @@ def propose_experiment(
     by_reason = metrics["byReason"]
     by_mode = metrics["byMode"]
     by_kol = metrics["byKol"]
+    active_sources = count_active_sources(cfg, kols)
 
     # 1. Curve floor bleed (0% WR on >= 3 Liquidity floor losses)
     liq = by_reason.get("Liquidity floor", {})
@@ -240,126 +279,136 @@ def propose_experiment(
         and liq.get("wins", 0) == 0
         and not on_cooldown(state, "curve_floor")
     ):
-        new_cfg = copy.deepcopy(cfg)
-        new_cfg["exits"]["curve_floor"]["enabled"] = False
         return {
             "knob": "curve_floor",
             "kind": "config",
+            "patchPath": ["exits", "curve_floor", "enabled"],
+            "newValue": False,
+            "prevValue": True,
             "summary": f"Disable curve_floor (was 0% WR across {liq['trades']} trades, {liq['netSol']:+.4f} SOL)",
-            "newConfig": new_cfg,
-            "prevConfig": copy.deepcopy(cfg),
         }
 
-    # 2. Mode C (creator_buyback) persistent bleed
+    # 2. Mode C (creator_buyback) persistent bleed — only if another trade source remains active
     mc = by_mode.get("mode_c", {})
     if (
-        cfg.get("strategy", {}).get("modes", {}).get("creator_buyback") is True
+        active_sources >= 2
+        and cfg.get("strategy", {}).get("modes", {}).get("creator_buyback") is True
         and mc.get("trades", 0) >= 15
         and mc.get("netSol", 0.0) < -0.05
         and (mc.get("wins", 0) / max(mc.get("trades", 1), 1)) < 0.25
         and not on_cooldown(state, "creator_buyback")
     ):
-        new_cfg = copy.deepcopy(cfg)
-        new_cfg["strategy"]["modes"]["creator_buyback"] = False
         return {
             "knob": "creator_buyback",
             "kind": "config",
+            "patchPath": ["strategy", "modes", "creator_buyback"],
+            "newValue": False,
+            "prevValue": True,
             "summary": f"Pause Mode C creator_buyback ({mc['trades']} trades, {mc['netSol']:+.4f} SOL)",
-            "newConfig": new_cfg,
-            "prevConfig": copy.deepcopy(cfg),
         }
 
-    # 3. Underperforming individual KOL (>= 15 trades, < 20% WR, < -0.05 SOL)
+    # 3. Underperforming individual KOL (>= 15 trades, < 20% WR, < -0.05 SOL) — keep >= 1 trade source alive
     enabled_kols = [k for k in kols if k.get("enabled")]
-    for k in enabled_kols:
-        kid = k["id"]
-        ks = by_kol.get(kid, {})
-        knob = f"kol:{kid}"
-        if (
-            ks.get("trades", 0) >= 15
-            and ks.get("netSol", 0.0) < -0.05
-            and (ks.get("wins", 0) / max(ks.get("trades", 1), 1)) < 0.20
-            and not on_cooldown(state, knob)
-        ):
-            return {
-                "knob": knob,
-                "kind": "kol",
-                "kolId": kid,
-                "kolLabel": k.get("label", kid),
-                "patch": {"enabled": False},
-                "prevPatch": {"enabled": True},
-                "summary": f"Disable underperforming KOL {k.get('label', kid)} ({ks['trades']} trades, {ks['netSol']:+.4f} SOL)",
-            }
+    if len(enabled_kols) >= 2 or active_sources >= 2:
+        for k in enabled_kols:
+            kid = k["id"]
+            ks = by_kol.get(kid, {})
+            knob = f"kol:{kid}"
+            if (
+                ks.get("trades", 0) >= 15
+                and ks.get("netSol", 0.0) < -0.05
+                and (ks.get("wins", 0) / max(ks.get("trades", 1), 1)) < 0.20
+                and not on_cooldown(state, knob)
+            ):
+                return {
+                    "knob": knob,
+                    "kind": "kol",
+                    "kolId": kid,
+                    "kolLabel": k.get("label", kid),
+                    "patch": {"enabled": False},
+                    "prevPatch": {"enabled": True},
+                    "summary": f"Disable underperforming KOL {k.get('label', kid)} ({ks['trades']} trades, {ks['netSol']:+.4f} SOL)",
+                }
 
-    # 4. Sizing guardrail if Dev-Dump losses dominate (>40% of losses) and default_buy_sol > 0.10
-    dev_dump_net = sum(
-        v.get("netSol", 0.0) for r, v in by_reason.items() if "Dev dump" in r
-    )
-    cur_buy = float(cfg.get("strategy", {}).get("default_buy_sol", 0.1))
+    # 4. Sizing guardrail if Dev-Dump losses dominate (>40% of grossLoss, >=3 trades, < -0.05 SOL)
+    dev_dump_trades = sum(v.get("trades", 0) for r, v in by_reason.items() if "dev dump" in r.lower())
+    dev_dump_net = sum(v.get("netSol", 0.0) for r, v in by_reason.items() if "dev dump" in r.lower())
+    strat = cfg.get("strategy", {})
+    cur_buy = float(strat.get("default_buy_sol", 0.1))
+    schema_min_buy = float(strat.get("min_buy_sol", MIN_BUY_SOL))
+    effective_min_buy = max(MIN_BUY_SOL, schema_min_buy)
     if (
-        metrics["netSol"] < 0
-        and dev_dump_net < metrics["netSol"] * 0.40
-        and cur_buy > 0.10
+        dev_dump_trades >= 3
+        and dev_dump_net < -0.05
+        and metrics["grossLoss"] > 0
+        and abs(dev_dump_net) > metrics["grossLoss"] * 0.40
+        and cur_buy > max(0.10, effective_min_buy)
         and not on_cooldown(state, "default_buy_sol")
     ):
-        next_buy = round(max(MIN_BUY_SOL, cur_buy - 0.02), 3)
-        if next_buy != cur_buy:
-            new_cfg = copy.deepcopy(cfg)
-            new_cfg["strategy"]["default_buy_sol"] = next_buy
+        next_buy = round(max(effective_min_buy, cur_buy - 0.02), 3)
+        if next_buy < cur_buy:
             return {
                 "knob": "default_buy_sol",
                 "kind": "config",
+                "patchPath": ["strategy", "default_buy_sol"],
+                "newValue": next_buy,
+                "prevValue": cur_buy,
                 "summary": f"Step down default_buy_sol {cur_buy} -> {next_buy} SOL (Dev-dump drag {dev_dump_net:+.4f} SOL)",
-                "newConfig": new_cfg,
-                "prevConfig": copy.deepcopy(cfg),
             }
 
-    # 5. Stop-loss tuning within [10%, 20%]
-    cur_sl = float(cfg.get("exits", {}).get("stop_loss_pct", 14.0))
-    sl_losses = sum(v.get("trades", 0) for r, v in by_reason.items() if "Stop-loss" in r)
-    if (
-        metrics["losses"] >= 10
-        and (sl_losses / metrics["losses"]) > 0.35
-        and cur_sl < MAX_SL_PCT
-        and not on_cooldown(state, "stop_loss_pct")
-    ):
-        next_sl = min(MAX_SL_PCT, round(cur_sl + 2.0, 1))
-        new_cfg = copy.deepcopy(cfg)
-        new_cfg["exits"]["stop_loss_pct"] = next_sl
-        return {
-            "knob": "stop_loss_pct",
-            "kind": "config",
-            "summary": f"Widen stop_loss_pct {cur_sl}% -> {next_sl}% ({sl_losses}/{metrics['losses']} losses were hard SL)",
-            "newConfig": new_cfg,
-            "prevConfig": copy.deepcopy(cfg),
-        }
+    # 5. Stop-loss tuning within [10%, 20%] (null-safe & case-insensitive for Rust "Hard stop-loss")
+    raw_sl = cfg.get("exits", {}).get("stop_loss_pct")
+    if raw_sl is not None:
+        cur_sl = float(raw_sl)
+        sl_losses = sum(
+            v.get("trades", 0) - v.get("wins", 0)
+            for r, v in by_reason.items()
+            if "stop-loss" in r.lower()
+        )
+        if (
+            metrics["losses"] >= 10
+            and (sl_losses / metrics["losses"]) > 0.35
+            and cur_sl < MAX_SL_PCT
+            and not on_cooldown(state, "stop_loss_pct")
+        ):
+            next_sl = min(MAX_SL_PCT, round(cur_sl + 2.0, 1))
+            return {
+                "knob": "stop_loss_pct",
+                "kind": "config",
+                "patchPath": ["exits", "stop_loss_pct"],
+                "newValue": next_sl,
+                "prevValue": cur_sl,
+                "summary": f"Widen stop_loss_pct {cur_sl}% -> {next_sl}% ({sl_losses}/{metrics['losses']} losses were hard SL)",
+            }
 
-    # 6. Instant TP1 tuning within [15%, 35%] if Time-stop (45s) dominates losses
+    # 6. Instant TP1 quantity tuning within [15%, 35%]: if Breakeven shield exits dominate winners,
+    #    taking slightly more profit at the +18% TP1 trigger locks in more SOL before retracement.
     cur_tp = int(cfg.get("exits", {}).get("instant_tp_pct", 25))
-    ts_losses = sum(v.get("trades", 0) for r, v in by_reason.items() if "Time-stop" in r)
+    be_wins = sum(v.get("wins", 0) for r, v in by_reason.items() if "breakeven" in r.lower())
     if (
-        metrics["losses"] >= 10
-        and (ts_losses / metrics["losses"]) > 0.30
-        and cur_tp > MIN_TP_PCT
+        metrics["wins"] >= 6
+        and (be_wins / metrics["wins"]) >= 0.65
+        and cur_tp < MAX_TP_PCT
         and not on_cooldown(state, "instant_tp_pct")
     ):
-        next_tp = max(MIN_TP_PCT, cur_tp - 5)
-        new_cfg = copy.deepcopy(cfg)
-        new_cfg["exits"]["instant_tp_pct"] = next_tp
+        next_tp = min(MAX_TP_PCT, cur_tp + 5)
         return {
             "knob": "instant_tp_pct",
             "kind": "config",
-            "summary": f"Lower instant_tp_pct {cur_tp}% -> {next_tp}% ({ts_losses}/{metrics['losses']} losses hit 45s time-stop)",
-            "newConfig": new_cfg,
-            "prevConfig": copy.deepcopy(cfg),
+            "patchPath": ["exits", "instant_tp_pct"],
+            "newValue": next_tp,
+            "prevValue": cur_tp,
+            "summary": f"Raise instant_tp_pct {cur_tp}% -> {next_tp}% ({be_wins}/{metrics['wins']} wins retraced to Breakeven shield)",
         }
 
     return None
 
 
-def apply_change(api: ApiClient, base_version: int, proposal: dict[str, Any]) -> int:
+def apply_change(api: ApiClient, base_version: int, cur_cfg: dict[str, Any], proposal: dict[str, Any]) -> int:
     if proposal["kind"] == "config":
-        res = api.request("PUT", "/api/config", {"baseVersion": base_version, "config": proposal["newConfig"]})
+        next_cfg = copy.deepcopy(cur_cfg)
+        set_nested(next_cfg, proposal["patchPath"], proposal["newValue"])
+        res = api.request("PUT", "/api/config", {"baseVersion": base_version, "config": next_cfg})
         return int(res.get("version", base_version + 1))
     if proposal["kind"] == "kol":
         api.request("PATCH", f"/api/kols/{proposal['kolId']}", proposal["patch"])
@@ -367,9 +416,11 @@ def apply_change(api: ApiClient, base_version: int, proposal: dict[str, Any]) ->
     return base_version
 
 
-def rollback_change(api: ApiClient, base_version: int, exp: dict[str, Any]) -> int:
+def rollback_change(api: ApiClient, base_version: int, cur_cfg: dict[str, Any], exp: dict[str, Any]) -> int:
     if exp["kind"] == "config":
-        res = api.request("PUT", "/api/config", {"baseVersion": base_version, "config": exp["prevConfig"]})
+        next_cfg = copy.deepcopy(cur_cfg)
+        set_nested(next_cfg, exp["patchPath"], exp["prevValue"])
+        res = api.request("PUT", "/api/config", {"baseVersion": base_version, "config": next_cfg})
         return int(res.get("version", base_version + 1))
     if exp["kind"] == "kol":
         api.request("PATCH", f"/api/kols/{exp['kolId']}", exp["prevPatch"])
@@ -382,6 +433,15 @@ def report_status(api: ApiClient, payload: dict[str, Any]) -> None:
         api.request("POST", "/api/observer/agent", payload)
     except Exception as e:
         log(f"WARN: failed to post agent status to /api/observer/agent ({e})")
+
+
+def make_empty_baseline(cfg_ver: int, marker_id: str | None) -> dict[str, Any]:
+    return {
+        "configVersion": cfg_ver,
+        "markerId": marker_id,
+        "startedAt": int(time.time() * 1000),
+        "metrics": compute_metrics([]),
+    }
 
 
 def run_cycle(api: ApiClient, state: dict[str, Any]) -> None:
@@ -401,102 +461,131 @@ def run_cycle(api: ApiClient, state: dict[str, Any]) -> None:
     mode_label = "AUTO_TUNER" if (engine_status == "SHADOW" and engine_source == "bridge") else "READ_ONLY_WATCHDOG"
 
     if mode_label != "AUTO_TUNER":
+        # Clear any active SHADOW experiment when leaving SHADOW so it never resumes stale later.
+        if state.get("activeExperiment") is not None:
+            aborted = state["activeExperiment"]
+            log(f"ABORTED experiment [{aborted['knob']}]: engine left SHADOW (now {engine_status}/{engine_source})")
+            state["history"] = ([{
+                "ts": int(time.time() * 1000),
+                "kind": "ABORTED_MODE_CHANGE",
+                "knob": aborted["knob"],
+                "summary": f"Aborted on mode change -> {engine_status}",
+            }] + state.get("history", []))[:50]
+            state["activeExperiment"] = None
+            state["baseline"] = None
         log(
             f"Mode={mode_label} (engine={engine_status}, source={engine_source}) | "
-            f"services={svc_health} | last25 WR={recent_25['winRatePct']}% net={recent_25['netSol']:+.4f} SOL"
+            f"services={svc_health} | last25 WR={recent_25['winRatePct']}% roi={recent_25['roiPct']:+.2f}% net={recent_25['netSol']:+.4f} SOL"
         )
     else:
         exp = state.get("activeExperiment")
         if exp is not None:
-            exp_trades = trades_since(closed_paper, exp.get("startClosedId"), int(exp.get("startedAt", 0)))
-            exp_m = compute_metrics(exp_trades)
-            if exp_m["trades"] >= EXPERIMENT_TRADES:
-                base_exp = float(exp.get("baselineExpectancySol", 0.0))
-                if exp_m["expectancySol"] >= base_exp - 0.0002:
-                    verdict = "KEEP"
-                    log(
-                        f"EXPERIMENT KEEP [{exp['knob']}]: {exp['summary']} | "
-                        f"exp={exp_m['expectancySol']:+.5f} vs base={base_exp:+.5f} SOL "
-                        f"(WR={exp_m['winRatePct']}%, net={exp_m['netSol']:+.4f} SOL over {exp_m['trades']} trades)"
-                    )
-                    state["baseline"] = {
-                        "configVersion": cfg_ver,
-                        "markerId": latest_paper_id,
-                        "startedAt": int(time.time() * 1000),
-                        "metrics": exp_m,
-                    }
-                else:
-                    verdict = "ROLLBACK"
-                    log(
-                        f"EXPERIMENT ROLLBACK [{exp['knob']}]: {exp['summary']} | "
-                        f"exp={exp_m['expectancySol']:+.5f} < base={base_exp:+.5f} SOL "
-                        f"(WR={exp_m['winRatePct']}%, net={exp_m['netSol']:+.4f} SOL)"
-                    )
-                    cfg_ver = rollback_change(api, cfg_ver, exp)
-                    set_cooldown(state, exp["knob"])
-                    state["baseline"] = {
-                        "configVersion": cfg_ver,
-                        "markerId": latest_paper_id,
-                        "startedAt": int(time.time() * 1000),
-                        "metrics": recent_25,
-                    }
+            # 1. Detect manual UI config edit mid-experiment -> abort cleanly without clobbering user edits!
+            abort_reason: str | None = None
+            if exp["kind"] == "config" and cfg_ver != int(exp.get("configVersion", -1)):
+                abort_reason = f"Manual config edit detected (exp v{exp.get('configVersion')} -> live v{cfg_ver})"
+            elif exp["kind"] == "kol":
+                cur_kol = next((k for k in kols if k.get("id") == exp.get("kolId")), None)
+                if cur_kol is None:
+                    abort_reason = f"KOL {exp.get('kolLabel')} was deleted mid-experiment"
+                elif cur_kol.get("enabled") is True:
+                    abort_reason = f"KOL {exp.get('kolLabel')} was manually re-enabled mid-experiment"
+            elif (time.time() - (int(exp.get("startedAt", 0)) / 1000.0)) > EXPERIMENT_TIMEOUT_SECS:
+                abort_reason = f"Experiment timed out after {EXPERIMENT_TIMEOUT_SECS // 3600}h"
+
+            if abort_reason:
+                log(f"ABORTED experiment [{exp['knob']}]: {abort_reason}")
                 state["history"] = ([{
                     "ts": int(time.time() * 1000),
-                    "kind": verdict,
+                    "kind": "ABORTED",
                     "knob": exp["knob"],
-                    "summary": exp["summary"],
-                    "baselineExpectancySol": base_exp,
-                    "experimentExpectancySol": exp_m["expectancySol"],
-                    "experimentNetSol": exp_m["netSol"],
-                    "experimentWinRatePct": exp_m["winRatePct"],
-                    "trades": exp_m["trades"],
+                    "summary": abort_reason,
                 }] + state.get("history", []))[:50]
                 state["activeExperiment"] = None
+                state["baseline"] = make_empty_baseline(cfg_ver, latest_paper_id)
             else:
-                log(
-                    f"Experiment in progress [{exp['knob']}]: {exp_m['trades']}/{EXPERIMENT_TRADES} trades | "
-                    f"WR={exp_m['winRatePct']}% net={exp_m['netSol']:+.4f} SOL (base exp={exp['baselineExpectancySol']:+.5f})"
-                )
+                exp_trades = trades_since(closed_paper, exp.get("startClosedId"), int(exp.get("startedAt", 0)))
+                exp_m = compute_metrics(exp_trades)
+                if exp_m["trades"] >= EXPERIMENT_TRADES:
+                    base_roi = float(exp.get("baselineRoiPct", 0.0))
+                    if exp_m["roiPct"] >= base_roi - 0.25:
+                        verdict = "KEEP"
+                        log(
+                            f"EXPERIMENT KEEP [{exp['knob']}]: {exp['summary']} | "
+                            f"ROI={exp_m['roiPct']:+.2f}% vs base={base_roi:+.2f}% "
+                            f"(WR={exp_m['winRatePct']}%, net={exp_m['netSol']:+.4f} SOL over {exp_m['trades']} trades)"
+                        )
+                        state["baseline"] = make_empty_baseline(cfg_ver, latest_paper_id)
+                    else:
+                        verdict = "ROLLBACK"
+                        log(
+                            f"EXPERIMENT ROLLBACK [{exp['knob']}]: {exp['summary']} | "
+                            f"ROI={exp_m['roiPct']:+.2f}% < base={base_roi:+.2f}% "
+                            f"(WR={exp_m['winRatePct']}%, net={exp_m['netSol']:+.4f} SOL)"
+                        )
+                        try:
+                            cfg_ver = rollback_change(api, cfg_ver, cfg, exp)
+                        except Exception as rb_err:
+                            log(f"WARN: rollback failed ({rb_err}); clearing experiment to avoid wedge")
+                            verdict = "ROLLBACK_FAILED"
+                        set_cooldown(state, exp["knob"])
+                        state["baseline"] = make_empty_baseline(cfg_ver, latest_paper_id)
+                    state["history"] = ([{
+                        "ts": int(time.time() * 1000),
+                        "kind": verdict,
+                        "knob": exp["knob"],
+                        "summary": exp["summary"],
+                        "baselineRoiPct": base_roi,
+                        "experimentRoiPct": exp_m["roiPct"],
+                        "experimentNetSol": exp_m["netSol"],
+                        "experimentWinRatePct": exp_m["winRatePct"],
+                        "trades": exp_m["trades"],
+                    }] + state.get("history", []))[:50]
+                    state["activeExperiment"] = None
+                else:
+                    log(
+                        f"Experiment in progress [{exp['knob']}]: {exp_m['trades']}/{EXPERIMENT_TRADES} trades | "
+                        f"WR={exp_m['winRatePct']}% ROI={exp_m['roiPct']:+.2f}% net={exp_m['netSol']:+.4f} SOL (base ROI={exp['baselineRoiPct']:+.2f}%)"
+                    )
         else:
-            # Initialize or evaluate baseline window
             base = state.get("baseline")
             if base is None or int(base.get("configVersion", -1)) != cfg_ver:
-                state["baseline"] = {
-                    "configVersion": cfg_ver,
-                    "markerId": latest_paper_id,
-                    "startedAt": int(time.time() * 1000),
-                    "metrics": recent_25,
-                }
+                state["baseline"] = make_empty_baseline(cfg_ver, latest_paper_id)
                 log(f"Anchored new SHADOW baseline at config v{cfg_ver} (awaiting {BASELINE_TRADES} trades)")
             else:
                 base_trades = trades_since(closed_paper, base.get("markerId"), int(base.get("startedAt", 0)))
-                base_m = compute_metrics(base_trades)
+                # Use rolling latest BASELINE_TRADES window so old regimes don't dilute recent performance.
+                base_m = compute_metrics(base_trades[:BASELINE_TRADES])
                 state["baseline"]["metrics"] = base_m
                 if base_m["trades"] >= BASELINE_TRADES:
                     proposal = propose_experiment(state, cfg, kols, base_m)
                     if proposal:
-                        new_ver = apply_change(api, cfg_ver, proposal)
-                        state["activeExperiment"] = {
-                            **proposal,
-                            "startedAt": int(time.time() * 1000),
-                            "startClosedId": latest_paper_id,
-                            "configVersion": new_ver,
-                            "baselineExpectancySol": base_m["expectancySol"],
-                            "tradesNeeded": EXPERIMENT_TRADES,
-                        }
-                        log(
-                            f"STARTED EXPERIMENT [{proposal['knob']}] (v{cfg_ver} -> v{new_ver}): "
-                            f"{proposal['summary']} | baseline exp={base_m['expectancySol']:+.5f} SOL ({base_m['trades']} trades)"
-                        )
+                        try:
+                            new_ver = apply_change(api, cfg_ver, cfg, proposal)
+                            state["activeExperiment"] = {
+                                **proposal,
+                                "startedAt": int(time.time() * 1000),
+                                "startClosedId": latest_paper_id,
+                                "configVersion": new_ver,
+                                "baselineRoiPct": base_m["roiPct"],
+                                "tradesNeeded": EXPERIMENT_TRADES,
+                            }
+                            log(
+                                f"STARTED EXPERIMENT [{proposal['knob']}] (v{cfg_ver} -> v{new_ver}): "
+                                f"{proposal['summary']} | baseline ROI={base_m['roiPct']:+.2f}% ({base_m['trades']} trades)"
+                            )
+                        except Exception as ap_err:
+                            log(f"WARN: failed to apply experiment [{proposal['knob']}] ({ap_err}); cooling down")
+                            set_cooldown(state, proposal["knob"])
                     else:
                         log(
                             f"Baseline healthy / no guardrail triggers at v{cfg_ver}: "
-                            f"{base_m['trades']} trades, WR={base_m['winRatePct']}%, net={base_m['netSol']:+.4f} SOL"
+                            f"{base_m['trades']} trades, WR={base_m['winRatePct']}%, ROI={base_m['roiPct']:+.2f}%, net={base_m['netSol']:+.4f} SOL"
                         )
                 else:
                     log(
                         f"Collecting baseline at v{cfg_ver}: {base_m['trades']}/{BASELINE_TRADES} trades | "
-                        f"WR={base_m['winRatePct']}% net={base_m['netSol']:+.4f} SOL"
+                        f"WR={base_m['winRatePct']}% ROI={base_m['roiPct']:+.2f}% net={base_m['netSol']:+.4f} SOL"
                     )
 
     save_state(state)
@@ -512,8 +601,9 @@ def run_cycle(api: ApiClient, state: dict[str, Any]) -> None:
             "progressTrades": em["trades"],
             "tradesNeeded": EXPERIMENT_TRADES,
             "currentNetSol": em["netSol"],
+            "currentRoiPct": em["roiPct"],
             "currentWinRatePct": em["winRatePct"],
-            "baselineExpectancySol": e["baselineExpectancySol"],
+            "baselineRoiPct": e["baselineRoiPct"],
             "startedAt": e["startedAt"],
         }
 
@@ -530,6 +620,7 @@ def run_cycle(api: ApiClient, state: dict[str, Any]) -> None:
             "trades": state["baseline"]["metrics"]["trades"],
             "needed": BASELINE_TRADES,
             "winRatePct": state["baseline"]["metrics"]["winRatePct"],
+            "roiPct": state["baseline"]["metrics"]["roiPct"],
             "netSol": state["baseline"]["metrics"]["netSol"],
             "expectancySol": state["baseline"]["metrics"]["expectancySol"],
         } if state.get("baseline") else None,
