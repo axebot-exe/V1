@@ -1554,7 +1554,7 @@ impl SignalDetector {
                         launch.ix_accounts
                     };
 
-                    // Track A1 (Non-SOL Quote CreateV2 with liquid PumpSwap route or pre-funded quote mint & <=5% dev buy)
+                    // Track A1 (Non-SOL Quote launch with liquid PumpSwap route or allowed quote mint)
                     // OR Track A2 (Allowlisted Creator) -> True Slot +0 immediate snipe!
                     let is_track_a1 = launch.quote_mint != WSOL_MINT
                         && !launch.is_mayhem
@@ -1589,7 +1589,7 @@ impl SignalDetector {
                                 uri: launch.uri,
                             },
                         });
-                    } else {
+                    } else if launch.quote_mint == WSOL_MINT {
                         // Track B (Standard SOL CreateV2): hold in PendingLaunchMap (TTL 10s) for cabal & velocity gates!
                         if self.pending_launches.len() >= 128 {
                             self.pending_launches.retain(|_, p| {

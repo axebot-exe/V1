@@ -187,9 +187,11 @@ export function DiagnosticsView() {
     const solBal = state.balances.sol ?? 0;
     const quoteCount = state.inventory.filter((i) => i.amount > 0).length;
     const engineOnline = state.engineSource === 'bridge';
-    const recentSlots = state.closed.slice(0, 50).filter((c) => typeof c.slotDelta === 'number');
+    const recentSlots = state.closed
+      .filter((c) => !String(c.id).startsWith('cl_paper_') && typeof c.slotDelta === 'number')
+      .slice(0, 50);
     const slot0Pct = recentSlots.length > 0
-      ? Math.round((recentSlots.filter((c) => c.slotDelta === 0).length * 100) / recentSlots.length)
+      ? Math.round((recentSlots.filter((c) => (c.slotDelta as number) <= 0).length * 100) / recentSlots.length)
       : 0;
     return [
       {
