@@ -136,6 +136,10 @@ impl LanderFanOut {
         self.builder.programs()
     }
 
+    pub fn set_mode_c_min_real_sol_lamports(&self, lamports: u64) {
+        self.builder.set_mode_c_min_real_sol_lamports(lamports);
+    }
+
     pub fn http_client(&self) -> reqwest::Client {
         self.http.clone()
     }
@@ -244,19 +248,18 @@ impl LanderFanOut {
                 } else {
                     lander.tip_accounts[idx % lander.tip_accounts.len()]
                 };
-                // 3-Wave Two-Tier spray (strictly capped at TTL <= 3 to avoid negative-EV +4..+15 slots):
-                // - Tier A (first half): 0ms, strict Slot +0, max_tip
-                // - Tier B-1 (middle): +40ms, Slot +0..+2, min_tip (catches late Slot +0 / early Slot +1)
-                // - Tier B-2 (final):  +95ms, Slot +0..+3, min_tip (catches congested Slot +1..+3 leaders)
+                // Strict Slot +0 for contested KOL backruns; Track B velocity-gated launches capped at Slot +0..+2.
+                let is_kol_trigger = matches!(trigger.kind, TriggerKind::KolBuy { .. });
+                let effective_ttl = if is_kol_trigger { 0 } else { buy_slot_ttl.min(2) };
                 let tier_a_count = (lander.fanout + 1) / 2;
-                let is_tier_a = buy_slot_ttl == 0 || lander.fanout <= 1 || idx < tier_a_count;
+                let is_tier_a = effective_ttl == 0 || lander.fanout <= 1 || idx < tier_a_count;
                 let is_final_wave = !is_tier_a && idx + 1 == lander.fanout;
                 let variant_ttl = if is_tier_a {
                     0
                 } else if is_final_wave {
-                    buy_slot_ttl.clamp(1, 3)
+                    effective_ttl.clamp(1, 2)
                 } else {
-                    buy_slot_ttl.clamp(1, 2)
+                    effective_ttl.clamp(1, 2)
                 };
                 let tip_lamports = if is_tier_a {
                     lander.max_tip_lamports

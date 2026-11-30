@@ -296,19 +296,26 @@ impl ExitEngine {
             return None;
         }
 
-        // 4. Instant Opening Take-Profit (+18% pop -> sell instant_tp_pct, e.g. 25%)
+        // 4. Instant Opening Take-Profit (+18% pop -> cap at <=15% on <0.50 SOL entries so runners keep 40%-50% moonbag)
         if !pos.instant_tp_fired && policy.instant_tp_pct > 0 && mult >= 1.18 {
             pos.instant_tp_fired = true;
             self.twap_state.insert(*mint, (now_secs, 0));
-            return Some(ExitOrder {
-                mint: *mint,
-                sell_pct: policy.instant_tp_pct,
-                close_account: policy.instant_tp_pct >= 100,
-                reason: "Instant TP1",
-            });
+            let eff_tp_pct = if pos.entry_price_sol < 0.50 {
+                policy.instant_tp_pct.min(15)
+            } else {
+                policy.instant_tp_pct
+            };
+            if eff_tp_pct > 0 {
+                return Some(ExitOrder {
+                    mint: *mint,
+                    sell_pct: eff_tp_pct,
+                    close_account: eff_tp_pct >= 100,
+                    reason: "Instant TP1",
+                });
+            }
         }
 
-        // 4b. Fhbh1D 15%-every-2s Exponential TWAP Drip while >= +18%, leaving a ~30% moonbag to trail
+        // 4b. Fhbh1D 15%-every-2s Exponential TWAP Drip on >=0.50 SOL runners above +25%, preserving >42% moonbag
         let rem_ratio = if pos.initial_tokens > 0.0 {
             current_ui_tokens / pos.initial_tokens
         } else {
@@ -317,8 +324,8 @@ impl ExitEngine {
         if policy.twap_drip_pct > 0
             && pos.entry_price_sol >= 0.50
             && pos.instant_tp_fired
-            && mult >= 1.18
-            && rem_ratio > 0.32
+            && mult >= 1.25
+            && rem_ratio > 0.42
         {
             let mut twap = self.twap_state.entry(*mint).or_insert((pos.opened_at_secs, 0));
             let (last_drip, drips) = *twap;

@@ -347,12 +347,14 @@ impl ShadowTrader {
                 if complete || v_tokens <= 0.0 || v_sol_lamports == 0 {
                     return;
                 }
-                // Mode C minimum liquidity floor (>= 3.0 SOL real reserves) so empty-curve volume bots never trigger 1.1s Liquidity floor!
-                if kol_id.as_deref() == Some("creator_buyback") && real_sol_lamports < 3_000_000_000 {
+                // Mode C minimum liquidity floor (configurable, default >= 3.0 SOL real reserves) so empty-curve volume bots never trigger 1.1s Liquidity floor!
+                let mode_c_min_real = self.executor.mode_c_min_real_sol_lamports();
+                if kol_id.as_deref() == Some("creator_buyback") && real_sol_lamports < mode_c_min_real {
                     debug!(
                         mint = %bs58_pk(&trigger.mint),
                         real_sol_lamports,
-                        "Shadow Mode C skipped: curve real_sol < 3.0 SOL minimum"
+                        mode_c_min_real,
+                        "Shadow Mode C skipped: curve real_sol below mode_c_min_real_sol"
                     );
                     return;
                 }
@@ -698,6 +700,16 @@ impl ShadowTrader {
                 "buySlot": buy_slot,
                 "slotDelta": slot_delta,
             });
+            // Record persistent per-mint re-entry cooldown on any loss, SL, Liquidity floor, Time-stop, or Dev-dump exit.
+            let is_loss_or_stop = total_proceeds_r < reported_entry
+                || reason.contains("Fail-fast")
+                || reason.contains("Hard stop")
+                || reason.contains("Liquidity floor")
+                || reason.contains("Time-stop")
+                || reason.contains("Dev dump");
+            if is_loss_or_stop {
+                self.executor.record_mint_loss_cooldown(mint);
+            }
             info!(
                 mint = %m_str,
                 symbol = %symbol,

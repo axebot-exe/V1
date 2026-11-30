@@ -294,11 +294,25 @@ pub fn build_venue_cpi_accounts(
 
 pub struct TxBuilder {
     pub programs: ProgramIds,
+    mode_c_min_real_sol_lamports: std::sync::atomic::AtomicU64,
 }
 
 impl TxBuilder {
     pub fn new(programs: ProgramIds) -> Self {
-        Self { programs }
+        Self {
+            programs,
+            mode_c_min_real_sol_lamports: std::sync::atomic::AtomicU64::new(3_000_000_000),
+        }
+    }
+
+    pub fn set_mode_c_min_real_sol_lamports(&self, lamports: u64) {
+        self.mode_c_min_real_sol_lamports
+            .store(lamports, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn mode_c_min_real_sol_lamports(&self) -> u64 {
+        self.mode_c_min_real_sol_lamports
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn programs(&self) -> &ProgramIds {
@@ -350,15 +364,17 @@ impl TxBuilder {
         } else if trigger.trigger_slot > 0 {
             // Direct-native mode: enforce on-chain Lighthouse AssertSysvarClock (disc=15, op=5 [<=]).
             // Respects Two-Tier per-variant TTL: Tier A = +0 (strict Slot 0), Tier B = +1..+4 safety net.
+            // Lock KOL backruns to strict Slot +0 (eliminates negative-EV +1/+2 fills); Track B launches capped at +2.
             let ttl = match trigger.kind {
-                TriggerKind::KolBuy { .. } => p.buy_slot_ttl.min(2),
-                TriggerKind::ZeroBlockLaunch { .. } => p.buy_slot_ttl.min(7),
+                TriggerKind::KolBuy { .. } => 0,
+                TriggerKind::ZeroBlockLaunch { .. } => p.buy_slot_ttl.min(2),
             };
             let max_slot = trigger.trigger_slot.saturating_add(ttl);
             ixs.push(crate::exits::assert_clock_slot_lte(max_slot));
             // Shield 2 (Fhbh1D DpBm3e parity at $0 deploy cost via mainnet Lighthouse):
             // Abort with 0 SOL tip if our tx lands BEFORE the KOL or if the KOL tx reverted.
             if let TriggerKind::KolBuy {
+                ref kol_id,
                 watched_balance_account,
                 is_spl_quote,
                 pre_balance,
@@ -402,6 +418,16 @@ impl TxBuilder {
                         crate::exits::OP_LESS_THAN_OR_EQUAL,
                         max_curve_reserve_lamports,
                     ));
+                }
+                // Shield 2c (Mode C Pre-Buy Liquidity Floor): abort with 0 SOL tip if real_sol_reserves < mode_c_min_real_sol (default 3.0 SOL).
+                if trigger.venue == Venue::PumpFun && kol_id == "creator_buyback" {
+                    let min_real = self.mode_c_min_real_sol_lamports();
+                    if min_real > 0 {
+                        ixs.push(crate::exits::assert_pumpfun_liquidity_floor(
+                            trigger.pool_pda,
+                            min_real,
+                        ));
+                    }
                 }
             }
         }

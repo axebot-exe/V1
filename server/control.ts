@@ -73,7 +73,7 @@ export class ControlPlane extends EventEmitter {
       latest = db.latestConfig()!;
     }
     if (typeof latest.config.strategy?.modes?.creator_buyback !== 'boolean') {
-      latest.config.strategy.modes.creator_buyback = true;
+      latest.config.strategy.modes.creator_buyback = false;
     }
     latest.config.strategy.launch_gates = {
       ...DEFAULT_CONFIG.strategy.launch_gates,
@@ -169,6 +169,45 @@ export class ControlPlane extends EventEmitter {
     this.publish({ type: 'kols_updated', ts: Date.now(), kols: this.db.listKols() });
   }
 
+  /** Automatic KOL Circuit Breaker: pauses any enabled KOL that drops <15% WR over its last 20 trades OR loses >0.50 SOL rolling. */
+  private evaluateKolCircuitBreaker(closed: ClosedPosition) {
+    if (!closed.kolId || closed.kolId === 'creator_buyback') return;
+    const kol = this.db.getKol(closed.kolId);
+    if (!kol || !kol.enabled) return;
+    const isPaper = closed.id.startsWith('cl_paper_');
+    const pool = this.rt?.closed ?? this.db.listClosed(500);
+    const recent = pool
+      .filter((c) => c.kolId === closed.kolId && c.id.startsWith('cl_paper_') === isPaper)
+      .slice(0, 20);
+    if (recent.length === 0) return;
+    const wins = recent.filter((c) => c.proceedsSol > c.entrySol).length;
+    const winRate = wins / recent.length;
+    const rollingNet = recent.reduce((acc, c) => acc + (c.proceedsSol - c.entrySol), 0);
+    const lowWr = recent.length >= 20 && winRate < 0.15;
+    const heavyLoss = rollingNet < -0.50;
+    if (!lowWr && !heavyLoss) return;
+    const paused: Kol = { ...kol, enabled: false };
+    this.db.upsertKol(paused);
+    this.cloud?.syncKol(paused);
+    this.db.audit({
+      actor: 'circuit-breaker',
+      ip: null,
+      action: 'kol.auto_paused',
+      target: kol.id,
+      detail: {
+        label: kol.label,
+        mode: isPaper ? 'paper' : 'live',
+        trades: recent.length,
+        winRatePct: +(winRate * 100).toFixed(1),
+        rollingNetSol: +rollingNet.toFixed(4),
+        reason: lowWr ? 'win_rate_below_15pct' : 'rolling_loss_exceeded_0.50_sol',
+      },
+    });
+    void this.engine.command({ type: 'kol.remove', id: kol.id }).catch(() => {});
+    this.publish({ type: 'kols_updated', ts: Date.now(), kols: this.db.listKols() });
+    console.warn(`[breaker] Auto-paused KOL ${kol.label} (${kol.id}): ${recent.length} trades, ${(winRate * 100).toFixed(1)}% WR, ${rollingNet.toFixed(4)} SOL rolling`);
+  }
+
   /** Forwards a live mainnet KOL or launch trigger over the bridge to the Rust engine when RUNNING. */
   dispatchLiveTrigger(trigger: BridgeTriggerPayload) {
     if (this.engineStatus !== 'RUNNING' || this.engineSource !== 'bridge') return;
@@ -207,6 +246,7 @@ export class ControlPlane extends EventEmitter {
       const net = closed.proceedsSol - closed.entrySol;
       this.rt.session = { ...this.rt.session, realizedSol: +(this.rt.session.realizedSol + net).toFixed(6) };
       this.recordPaperKolOutcome(closed);
+      this.evaluateKolCircuitBreaker(closed);
     }
     this.publish({ type: 'position_updated', ts: Date.now(), positions: this.rt.positions, closed });
     if (openedNew || closed) this.publish({ type: 'session_updated', ts: Date.now(), session: this.rt.session });
@@ -386,6 +426,7 @@ export class ControlPlane extends EventEmitter {
             }
             this.cloud?.syncClosed(closed);
             this.recordPaperKolOutcome(closed);
+            this.evaluateKolCircuitBreaker(closed);
             const net = closed.proceedsSol - closed.entrySol;
             r.session = { ...r.session, realizedSol: +(r.session.realizedSol + net).toFixed(6) };
           }
@@ -429,6 +470,8 @@ export class ControlPlane extends EventEmitter {
           this.db.insertClosed(e.closed);
           void this.resolveClosedLandingSlot(e.closed.id, e.closed.mint, e.closed.buySlot ?? null);
           this.cloud?.syncClosed(e.closed);
+          this.recordPaperKolOutcome(e.closed);
+          this.evaluateKolCircuitBreaker(e.closed);
           closedBatch.push(e.closed);
         } else {
           const nextMints = new Set(enriched.map((p) => p.mint));
@@ -459,6 +502,7 @@ export class ControlPlane extends EventEmitter {
               void this.resolveClosedLandingSlot(cl.id, cl.mint);
               this.cloud?.syncClosed(cl);
               this.recordPaperKolOutcome(cl);
+              this.evaluateKolCircuitBreaker(cl);
               liveNetDelta += cl.proceedsSol - cl.entrySol;
               closedBatch.push(cl);
             }
@@ -848,6 +892,7 @@ export class ControlPlane extends EventEmitter {
         const net = closed.proceedsSol - closed.entrySol;
         r.session = { ...r.session, realizedSol: +(r.session.realizedSol + net).toFixed(6) };
         this.recordPaperKolOutcome(closed);
+      this.evaluateKolCircuitBreaker(closed);
       } else {
         const updated: Position = {
           ...pos,

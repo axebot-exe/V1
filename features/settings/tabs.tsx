@@ -145,7 +145,9 @@ export function StrategyTab() {
         <NumField path="strategy.max_curve_reserve_sol" label="Max bonding-curve reserve" unit="SOL" hint="Skip pools that already hold more than this." />
         <NumField path="strategy.slippage_bps" label="Buy slippage" unit="bps" hint={`${(draft.strategy.slippage_bps / 100 || 0).toFixed(2)}%`} />
         <NumField path="strategy.default_kol_margin_sol" label="Default KOL balance-drop margin" unit="SOL" hint="Default 0.02 SOL. Per-wallet values on the watchlist override it." />
-        <SlotRangeField path="strategy.buy_slot_ttl" label="Buy slot TTL" hint="Reject buys landing after trigger slot + max. Default +0 to +4." />
+        <SlotRangeField path="strategy.buy_slot_ttl" label="Buy slot TTL" hint="KOL backruns are locked to strict Slot +0; Track B launches use +0 to max (default +0 to +2)." />
+        <NumField path="strategy.launch_gates.mode_c_min_real_sol" label="Mode C min real SOL" unit="SOL" hint="Minimum Pump.fun curve real_sol_reserves before dispatching a Mode C buy (default 3.0 SOL, >=6x exit floor)." />
+        <NumField path="strategy.launch_gates.mint_loss_cooldown_secs" label="Per-mint loss cooldown" unit="s" hint="Blocks re-entering any mint after a loss, SL, Liquidity floor, or Time-stop exit (default 900s = 15m). Persists across restarts." />
       </Section>
       <Section title="Track A1 & Track B Launch Velocity / Cabal Gates" desc="Track A1 (non-SOL quote launches with liquid PumpSwap route / allowed quote mint) and Track A2 (allowlisted creators) fire at true Slot +0. Standard SOL launches use Track B (1–10s cabal + velocity gate).">
         <NumField path="strategy.launch_gates.max_dev_buy_sol" label="Max dev buy" unit="SOL" hint="Rejects heavy dev-bundled traps (default 2.5 SOL). Farm-bot 0.98–1.03 SOL band is always skipped." />
@@ -257,7 +259,7 @@ export function ExitsTab() {
         <NumField path="exits.stop_loss_pct" label="Hard stop-loss" unit="% below entry" nullable />
         <NumField path="exits.fail_fast_sl_pct" label="Fail-fast stop-loss (3–12s)" unit="% below entry" hint="Exits early dumps within 3–12s before hard SL. Default 8%. 0 disables." />
         <NumField path="exits.time_stop_secs" label="Dead-token time-stop" unit="s" hint="Exits flat/dead launches that never hit +18% (default 45s). 0 disables." />
-        <NumField path="exits.twap_drip_pct" label="Exponential TWAP drip" unit="% / 2s" hint="Clips remaining balance every 2s on >=0.5 SOL runners above +18% (default 15%). 0 disables." />
+        <NumField path="exits.twap_drip_pct" label="Exponential TWAP drip" unit="% / 2s" hint="Clips remaining balance every 2s on >=0.5 SOL runners above +25%, keeping >42% moonbag (default 15%). 0 disables." />
         <NumField path="exits.trailing_stop_pct" label="Trailing stop" unit="% from peak" nullable />
         <SlotRangeField path="exits.sell_slot_ttl" label="Sell slot TTL" hint="Lighthouse slot assertion on sells. Default +7 to +9." />
         <ToggleField path="exits.curve_floor.enabled" label="Bonding-curve reserve floor check" desc="Lighthouse assertion on real_sol_reserves before selling." />

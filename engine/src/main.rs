@@ -367,7 +367,7 @@ fn apply_bridge_exits(cmd: &Value, exits: &ExitEngine) {
     exits.update_policy(policy);
 }
 
-fn apply_bridge_launch_filter(cmd: &Value, detector: &SignalDetector) {
+fn apply_bridge_launch_filter(cmd: &Value, detector: &SignalDetector, executor: &ExecutorService) {
     let cfg = cmd.get("config").unwrap_or(cmd);
     let mut filter = LaunchFilterConfig::default();
     if let Some(en) = cfg.pointer("/strategy/modes/pumpfun_create_snipe").and_then(|v| v.as_bool()) {
@@ -394,6 +394,12 @@ fn apply_bridge_launch_filter(cmd: &Value, detector: &SignalDetector) {
         }
         if let Some(sol) = lg.get("max_real_sol").and_then(|v| v.as_f64()) {
             filter.max_real_sol_lamports = (sol.clamp(5.0, 85.0) * 1_000_000_000.0) as u64;
+        }
+        if let Some(sol) = lg.get("mode_c_min_real_sol").and_then(|v| v.as_f64()) {
+            executor.set_mode_c_min_real_sol_lamports((sol.clamp(0.5, 30.0) * 1_000_000_000.0) as u64);
+        }
+        if let Some(secs) = lg.get("mint_loss_cooldown_secs").and_then(|v| v.as_u64()) {
+            executor.set_mint_loss_cooldown_secs(secs.min(7_200));
         }
         if let Some(arr) = lg.get("allowlisted_creators").and_then(|v| v.as_array()) {
             filter.allowlisted_creators = arr
@@ -621,7 +627,7 @@ async fn connect_bridge_once(
                                 apply_bridge_config(&cmd, &ctx.executor, &ctx.rpc_url, ctx.default_hot_wallet);
                                 apply_bridge_exits(&cmd, &ctx.exit_engine);
                                 apply_bridge_exits(&cmd, &ctx.shadow_trader.exits());
-                                apply_bridge_launch_filter(&cmd, &ctx.detector);
+                                apply_bridge_launch_filter(&cmd, &ctx.detector, &ctx.executor);
                                 (true, None)
                             }
                             "kol.upsert" => match apply_kol_upsert(&cmd, &ctx.watchlist) {
@@ -1176,6 +1182,7 @@ async fn main() {
                         dump_detector.block_rugged_creator(cr);
                     }
                 }
+                dump_exec.record_mint_loss_cooldown(mint);
                 info!(
                     mint = %bs58::encode(&mint).into_string(),
                     raw_tok_bal = pos.token_balance,
@@ -1370,6 +1377,14 @@ async fn main() {
                         if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, !sell_cooling_down) {
                             if !sell_cooling_down {
                             last_sell_at.insert(pos.mint, now_ms());
+                            if order.reason.contains("Fail-fast")
+                                || order.reason.contains("Hard stop")
+                                || order.reason.contains("Liquidity floor")
+                                || order.reason.contains("Time-stop")
+                                || order.reason.contains("Dev dump")
+                            {
+                                exit_exec.record_mint_loss_cooldown(pos.mint);
+                            }
                             info!(
                                 mint = %bs58::encode(&pos.mint).into_string(),
                                 sell_pct = order.sell_pct,

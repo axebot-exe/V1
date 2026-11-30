@@ -72,6 +72,8 @@ export const LaunchGatesSchema = z.object({
   min_organic_buyers: int(1, 50, ' buyers').default(5),
   min_organic_net_sol: sol(0.1, 100).default(3),
   max_real_sol: sol(5, 85).default(30),
+  mode_c_min_real_sol: sol(0.5, 30).default(3),
+  mint_loss_cooldown_secs: int(0, 7200, ' s').default(900),
   allowlisted_creators: z.array(pubkey).max(64).default([]),
 }).default({
   max_dev_buy_sol: 2.5,
@@ -79,11 +81,13 @@ export const LaunchGatesSchema = z.object({
   min_organic_buyers: 5,
   min_organic_net_sol: 3,
   max_real_sol: 30,
+  mode_c_min_real_sol: 3,
+  mint_loss_cooldown_secs: 900,
   allowlisted_creators: [],
 });
 
 export const StrategySchema = z.object({
-  modes: z.object({ kol_backrun: z.boolean(), pumpfun_create_snipe: z.boolean(), creator_buyback: z.boolean().default(true), generic_quote_snipe: z.boolean() }),
+  modes: z.object({ kol_backrun: z.boolean(), pumpfun_create_snipe: z.boolean(), creator_buyback: z.boolean().default(false), generic_quote_snipe: z.boolean() }),
   default_buy_sol: sol(0.01, 100),
   min_buy_sol: sol(0.01, 100),
   max_buy_sol: sol(0.01, 100),
@@ -223,10 +227,10 @@ export const DEFAULT_CONFIG: BotConfig = {
     max_hot_wallet_sol: 50,
   },
   strategy: {
-    modes: { kol_backrun: true, pumpfun_create_snipe: false, creator_buyback: true, generic_quote_snipe: false },
+    modes: { kol_backrun: true, pumpfun_create_snipe: false, creator_buyback: false, generic_quote_snipe: false },
     default_buy_sol: 0.5, min_buy_sol: 0.1, max_buy_sol: 8,
     max_curve_reserve_sol: 60, slippage_bps: 1200, default_kol_margin_sol: 0.02,
-    buy_slot_ttl: { min: 0, max: 4 },
+    buy_slot_ttl: { min: 0, max: 2 },
     generic_quote_mints: [],
     launch_gates: {
       max_dev_buy_sol: 2.5,
@@ -234,6 +238,8 @@ export const DEFAULT_CONFIG: BotConfig = {
       min_organic_buyers: 5,
       min_organic_net_sol: 3,
       max_real_sol: 30,
+      mode_c_min_real_sol: 3,
+      mint_loss_cooldown_secs: 900,
       allowlisted_creators: [],
     },
   },

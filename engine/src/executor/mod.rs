@@ -8,12 +8,12 @@ pub mod telemetry;
 pub mod wire;
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, RwLock,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::ingest::{pubkey_to_bs58, PubkeyBytes, TriggerEvent, TriggerKind, Venue};
 pub use builder::{
@@ -50,7 +50,12 @@ pub struct ExecutorService {
     exit_engine: Option<Arc<crate::exits::ExitEngine>>,
     shadow_trader: RwLock<Option<Arc<crate::safety::ShadowTrader>>>,
     recent_buy_mints: dashmap::DashMap<PubkeyBytes, u64>,
+    mint_loss_cooldowns: dashmap::DashMap<PubkeyBytes, u64>,
+    mint_loss_cooldown_ms: AtomicU64,
+    mode_c_min_real_sol_lamports: AtomicU64,
 }
+
+const MINT_COOLDOWNS_FILE: &str = "/opt/whal-bot/.mint_cooldowns.json";
 
 impl ExecutorService {
     pub fn new(
@@ -81,7 +86,86 @@ impl ExecutorService {
             exit_engine,
             shadow_trader: RwLock::new(None),
             recent_buy_mints: dashmap::DashMap::new(),
+            mint_loss_cooldowns: Self::load_mint_cooldowns(),
+            mint_loss_cooldown_ms: AtomicU64::new(900_000),
+            mode_c_min_real_sol_lamports: AtomicU64::new(3_000_000_000),
         }
+    }
+
+    fn load_mint_cooldowns() -> dashmap::DashMap<PubkeyBytes, u64> {
+        let map = dashmap::DashMap::new();
+        let Ok(raw) = std::fs::read_to_string(MINT_COOLDOWNS_FILE) else {
+            return map;
+        };
+        let Ok(parsed) = serde_json::from_str::<std::collections::HashMap<String, u64>>(&raw) else {
+            return map;
+        };
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        for (k, ts) in parsed {
+            if now_ms.saturating_sub(ts) < 7_200_000 {
+                if let Ok(bytes) = bs58::decode(&k).into_vec() {
+                    if bytes.len() == 32 {
+                        let mut pk = [0u8; 32];
+                        pk.copy_from_slice(&bytes);
+                        map.insert(pk, ts);
+                    }
+                }
+            }
+        }
+        info!(loaded = map.len(), "Loaded persistent per-mint loss cooldowns");
+        map
+    }
+
+    fn persist_mint_cooldowns(&self) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let ttl_ms = self.mint_loss_cooldown_ms.load(Ordering::Relaxed).max(900_000);
+        let mut out = std::collections::HashMap::new();
+        for entry in self.mint_loss_cooldowns.iter() {
+            if now_ms.saturating_sub(*entry.value()) < ttl_ms {
+                out.insert(pubkey_to_bs58(entry.key()), *entry.value());
+            }
+        }
+        if let Ok(json) = serde_json::to_string(&out) {
+            let tmp = format!("{MINT_COOLDOWNS_FILE}.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, MINT_COOLDOWNS_FILE);
+            }
+        }
+    }
+
+    pub fn set_mint_loss_cooldown_secs(&self, secs: u64) {
+        self.mint_loss_cooldown_ms
+            .store(secs.min(7_200) * 1_000, Ordering::Relaxed);
+    }
+
+    pub fn set_mode_c_min_real_sol_lamports(&self, lamports: u64) {
+        self.mode_c_min_real_sol_lamports
+            .store(lamports, Ordering::Relaxed);
+        self.fanout.set_mode_c_min_real_sol_lamports(lamports);
+    }
+
+    pub fn mode_c_min_real_sol_lamports(&self) -> u64 {
+        self.mode_c_min_real_sol_lamports.load(Ordering::Relaxed)
+    }
+
+    pub fn record_mint_loss_cooldown(&self, mint: PubkeyBytes) {
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.mint_loss_cooldowns.insert(mint, now_ms);
+        if self.mint_loss_cooldowns.len() > 2_000 {
+            let ttl_ms = self.mint_loss_cooldown_ms.load(Ordering::Relaxed).max(900_000);
+            self.mint_loss_cooldowns
+                .retain(|_, &mut t| now_ms.saturating_sub(t) < ttl_ms);
+        }
+        self.persist_mint_cooldowns();
     }
 
     pub fn nonce_pool(&self) -> NoncePool {
@@ -252,6 +336,27 @@ impl ExecutorService {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let loss_cd_ms = self.mint_loss_cooldown_ms.load(Ordering::Relaxed);
+        if loss_cd_ms > 0 {
+            if let Some(loss_ts) = self.mint_loss_cooldowns.get(&trigger.mint) {
+                let elapsed = now_ms.saturating_sub(*loss_ts);
+                if elapsed < loss_cd_ms {
+                    debug!(
+                        mint = %pubkey_to_bs58(&trigger.mint),
+                        remaining_secs = (loss_cd_ms - elapsed) / 1_000,
+                        "cooldown_blocked"
+                    );
+                    return BurstDispatchSummary {
+                        slot: trigger.trigger_slot,
+                        total_sent: 0,
+                        accepted: 0,
+                        winner: None,
+                        winning_signature: None,
+                        results: Vec::new(),
+                    };
+                }
+            }
+        }
         if let Some(prev) = self.recent_buy_mints.get(&trigger.mint) {
             if now_ms.saturating_sub(*prev) < dedupe_ms {
                 return BurstDispatchSummary {

@@ -7,8 +7,8 @@ const emptyStats = () => ({ wins: 0, losses: 0, realizedSol: 0, lastSeenSlot: nu
 
 export const DEFAULT_KOLS: Kol[] = [
   // (A) Tier-1 & Active Native SOL KOL / Whale Wallets (enabled by default, -0.02 SOL guard)
-  { id: 'kol_cented', label: 'Cented', pubkey: 'CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o', quote: 'SOL', triggerMargin: 0.02, buySizeSol: 1.5, maxCurveReserveSol: 55, enabled: true, stats: emptyStats() },
-  { id: 'kol_decu', label: 'Decu', pubkey: '4vw54BmAogeRV3vPKWyFet5yf8DTLcREzdSzx4rw9Ud9', quote: 'SOL', triggerMargin: 0.02, buySizeSol: 1.5, maxCurveReserveSol: 55, enabled: true, stats: emptyStats() },
+  { id: 'kol_cented', label: 'Cented', pubkey: 'CyaE1VxvBrahnPWkqm5VsdCvyS2QmNht2UFrKJHga54o', quote: 'SOL', triggerMargin: 0.02, buySizeSol: 1.5, maxCurveReserveSol: 55, enabled: false, stats: emptyStats() },
+  { id: 'kol_decu', label: 'Decu', pubkey: '4vw54BmAogeRV3vPKWyFet5yf8DTLcREzdSzx4rw9Ud9', quote: 'SOL', triggerMargin: 0.02, buySizeSol: 1.5, maxCurveReserveSol: 55, enabled: false, stats: emptyStats() },
   { id: 'kol_theo', label: 'Theo', pubkey: 'Bi4rd5FH5bYEN8scZ7wevxNZyNmKHdaBcvewdPFxYdLt', quote: 'SOL', triggerMargin: 0.02, buySizeSol: 1.5, maxCurveReserveSol: 55, enabled: true, stats: emptyStats() },
   { id: 'kol_megawhale', label: 'Mega-Whale (4.5k SOL)', pubkey: '6DQAGJT7VZPVBsuG4kn3AvpyHCEi7B2RFFvMZdbqQqqP', quote: 'SOL', triggerMargin: 0.02, buySizeSol: 1.5, maxCurveReserveSol: 55, enabled: true, stats: emptyStats() },
   { id: 'kol_whale5', label: 'Whale #5 (170 SOL)', pubkey: 'n62QUDHwXWCnZyArC9KsP3PqeBzf7WwAMqRLtwUgR7z', quote: 'SOL', triggerMargin: 0.02, buySizeSol: 0.5, maxCurveReserveSol: 50, enabled: true, stats: emptyStats() },
