@@ -204,13 +204,14 @@ impl ShadowTrader {
             return;
         }
 
-        // 1. Shield 1 (Slot TTL): match Real SOL direct-native Lighthouse TTL.
+        // 1. Shield 1 (Slot TTL): 1:1 parity with live builder.rs (KOL = strict Slot +0, Track B Launch <= +2).
         let max_ttl = match trigger.kind {
-            TriggerKind::KolBuy { .. } => cfg.buy_slot_ttl.min(2),
-            TriggerKind::ZeroBlockLaunch { .. } => cfg.buy_slot_ttl.min(3),
+            TriggerKind::KolBuy { .. } => 0,
+            TriggerKind::ZeroBlockLaunch { .. } => cfg.buy_slot_ttl.min(2),
         };
         let pre_slot = self.shredstream.latest_slot();
         if trigger.trigger_slot > 0 && pre_slot > trigger.trigger_slot.saturating_add(max_ttl) {
+            self.executor.clear_recent_buy_mint(&trigger.mint);
             debug!(
                 mint = %bs58_pk(&trigger.mint),
                 trigger_slot = trigger.trigger_slot,
@@ -225,6 +226,7 @@ impl ShadowTrader {
 
         let landed_slot = self.shredstream.latest_slot().max(trigger.trigger_slot);
         if trigger.trigger_slot > 0 && landed_slot > trigger.trigger_slot.saturating_add(max_ttl) {
+            self.executor.clear_recent_buy_mint(&trigger.mint);
             debug!(
                 mint = %bs58_pk(&trigger.mint),
                 trigger_slot = trigger.trigger_slot,
@@ -350,6 +352,7 @@ impl ShadowTrader {
                 // Mode C minimum liquidity floor (configurable, default >= 3.0 SOL real reserves) so empty-curve volume bots never trigger 1.1s Liquidity floor!
                 let mode_c_min_real = self.executor.mode_c_min_real_sol_lamports();
                 if kol_id.as_deref() == Some("creator_buyback") && real_sol_lamports < mode_c_min_real {
+                    self.executor.clear_recent_buy_mint(&trigger.mint);
                     debug!(
                         mint = %bs58_pk(&trigger.mint),
                         real_sol_lamports,
@@ -401,6 +404,18 @@ impl ShadowTrader {
                     return;
                 };
                 if base_raw == 0 || quote_raw == 0 {
+                    self.executor.clear_recent_buy_mint(&trigger.mint);
+                    return;
+                }
+                let mode_c_min_real = self.executor.mode_c_min_real_sol_lamports();
+                if kol_id.as_deref() == Some("creator_buyback") && quote_raw < mode_c_min_real {
+                    self.executor.clear_recent_buy_mint(&trigger.mint);
+                    debug!(
+                        mint = %bs58_pk(&trigger.mint),
+                        quote_raw,
+                        mode_c_min_real,
+                        "Shadow Mode C PumpSwap skipped: quote vault below mode_c_min_real_sol"
+                    );
                     return;
                 }
                 let base_ui = base_raw as f64 / 1e6;
@@ -429,7 +444,7 @@ impl ShadowTrader {
         let tip_lamports = cfg
             .landers
             .iter()
-            .filter(|l| l.enabled && l.fanout > 0)
+            .filter(|l| l.enabled && l.fanout > 0 && l.id != crate::executor::LanderId::Tpu)
             .map(|l| if is_slot_zero { l.max_tip_lamports } else { l.min_tip_lamports })
             .min()
             .unwrap_or(1_000_000);
@@ -656,7 +671,7 @@ impl ShadowTrader {
         let sell_tip_lamports = cfg
             .landers
             .iter()
-            .filter(|l| l.enabled && l.fanout > 0)
+            .filter(|l| l.enabled && l.fanout > 0 && l.id != crate::executor::LanderId::Tpu)
             .map(|l| l.min_tip_lamports)
             .min()
             .unwrap_or(500_000);

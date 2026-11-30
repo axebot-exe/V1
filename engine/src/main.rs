@@ -311,8 +311,12 @@ fn apply_bridge_exits(cmd: &Value, exits: &ExitEngine) {
         policy.same_slot_take_profit_pct = v.min(100);
         policy.same_slot_take_profit_enabled = v > 0;
     }
-    if let Some(v) = ex.get("stop_loss_pct").and_then(|v| v.as_f64()) {
-        policy.stop_loss_pct = v.clamp(0.0, 99.0);
+    if let Some(sl) = ex.get("stop_loss_pct") {
+        if sl.is_null() {
+            policy.stop_loss_pct = 0.0;
+        } else if let Some(v) = sl.as_f64() {
+            policy.stop_loss_pct = v.clamp(0.0, 99.0);
+        }
     }
     if let Some(v) = ex.get("fail_fast_sl_pct").and_then(|v| v.as_f64()) {
         policy.fail_fast_sl_pct = v.clamp(0.0, 50.0);
@@ -353,9 +357,7 @@ fn apply_bridge_exits(cmd: &Value, exits: &ExitEngine) {
                 steps.push(LadderStep { sell_pct, trigger });
             }
         }
-        if !steps.is_empty() {
-            policy.ladder = steps;
-        }
+        policy.ladder = steps;
     }
     info!(
         instant_tp_pct = policy.instant_tp_pct,
@@ -674,7 +676,7 @@ async fn connect_bridge_once(
                                             let raw_slot = t.get("slot").and_then(|v| v.as_u64()).unwrap_or(0);
                                             let latest_shred_slot = ctx.shredstream.latest_slot();
                                             let kind_check = t.get("kind").and_then(|v| v.as_str()).unwrap_or("kol_buy");
-                                            let max_stale = if kind_check == "kol_buy" { 2u64 } else { 3u64 };
+                                            let max_stale = if kind_check == "kol_buy" { 0u64 } else { 2u64 };
                                             if raw_slot > 0 && latest_shred_slot > raw_slot.saturating_add(max_stale) {
                                                 info!(
                                                     mint = mint_s,
@@ -683,8 +685,8 @@ async fn connect_bridge_once(
                                                     latest_slot = latest_shred_slot,
                                                     "Dropping stale bridge trigger.dispatch (exceeds Lighthouse TTL)"
                                                 );
-                                                continue;
-                                            }
+                                                (false, Some("Stale trigger exceeds Lighthouse TTL".into()))
+                                            } else {
                                             let slot = if raw_slot > 0 { raw_slot } else { latest_shred_slot };
                                             let buy_size_sol = t.get("buySizeSol").and_then(|v| v.as_f64()).unwrap_or(0.1).clamp(0.01, 50.0);
                                             let max_curve_sol = t.get("maxCurveReserveSol").and_then(|v| v.as_f64()).unwrap_or(55.0);
@@ -754,6 +756,7 @@ async fn connect_bridge_once(
                                             info!(mint = %mint_s, kind = %kind_str, slot, "Received bridge trigger.dispatch -> publishing to OpportunityBus");
                                             ctx.bus.publish(trigger);
                                             (true, None)
+                                            }
                                         }
                                         _ => (false, Some("Invalid mint or poolPda".into())),
                                     }
@@ -1182,7 +1185,6 @@ async fn main() {
                         dump_detector.block_rugged_creator(cr);
                     }
                 }
-                dump_exec.record_mint_loss_cooldown(mint);
                 info!(
                     mint = %bs58::encode(&mint).into_string(),
                     raw_tok_bal = pos.token_balance,
@@ -1208,6 +1210,11 @@ async fn main() {
                 tokio::spawn(async move {
                     let _ = exec_clone.execute_sell(params).await;
                 });
+                // Record cooldown AFTER spawning the emergency sell; skip cooldown on profitable (+18%+ armed) KOL mirror exits.
+                let is_dev_dump = pos.kol_id.is_none() || pos.kol_id.as_deref() == Some("creator_buyback");
+                if is_dev_dump || !pos.breakeven_armed {
+                    dump_exec.record_mint_loss_cooldown(mint);
+                }
             }
         });
     }
@@ -1317,9 +1324,17 @@ async fn main() {
                                         }
                                     }
                                 }
-                                // Skip Pump.fun bonding-curve sells once curve has graduated (`complete == 1`) to avoid Custom(6005) spam.
+                                // Once Pump.fun curve graduates (`complete == 1`), release bonding-curve monitor slot so max-5 isn't wedged (tokens stay in wallet).
                                 if pos.venue == Venue::PumpFun && buf.len() >= 49 && buf[48] == 1 {
-                                    (0.0, 0, 0)
+                                    warn!(
+                                        mint = %bs58::encode(&pos.mint).into_string(),
+                                        "Pump.fun curve graduated (complete=1) -> releasing bonding-curve monitor slot"
+                                    );
+                                    zero_ticks.remove(&pos.mint);
+                                    last_ui.remove(&pos.mint);
+                                    last_sell_at.remove(&pos.mint);
+                                    exit_mgr.remove_position(&pos.mint);
+                                    continue;
                                 } else {
                                 let v_tokens = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8])) as f64 / 1e6;
                                 let v_sol = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
@@ -1375,12 +1390,16 @@ async fn main() {
                         .unwrap_or(false);
                     if raw_tok_bal > 0 && price_sol > 0.0 {
                         if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, !sell_cooling_down) {
-                            if !sell_cooling_down {
+                            // Always allow 100% emergency exits (Hard SL / Fail-fast SL / Liquidity floor) even during 1.5s partial-sell cooldown!
+                            if !sell_cooling_down || order.sell_pct >= 100 {
                             last_sell_at.insert(pos.mint, now_ms());
-                            if order.reason.contains("Fail-fast")
+                            let closing_at_loss = order.sell_pct >= 100 && init_toks > 0.0 && (price_sol * init_toks) < pos.entry_price_sol;
+                            if closing_at_loss
+                                || order.reason.contains("Fail-fast")
                                 || order.reason.contains("Hard stop")
                                 || order.reason.contains("Liquidity floor")
                                 || order.reason.contains("Time-stop")
+                                || order.reason.contains("Time cap")
                                 || order.reason.contains("Dev dump")
                             {
                                 exit_exec.record_mint_loss_cooldown(pos.mint);

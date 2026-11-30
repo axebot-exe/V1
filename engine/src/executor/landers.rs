@@ -249,15 +249,14 @@ impl LanderFanOut {
                     lander.tip_accounts[idx % lander.tip_accounts.len()]
                 };
                 // Strict Slot +0 for contested KOL backruns; Track B velocity-gated launches capped at Slot +0..+2.
+                // Keep Wave 1 (0ms, max_tip) / Wave 2 (+25ms on KOL Slot-0 or +40/+95ms on Track B, min_tip) to avoid 429 spikes & TPU fee burn.
                 let is_kol_trigger = matches!(trigger.kind, TriggerKind::KolBuy { .. });
                 let effective_ttl = if is_kol_trigger { 0 } else { buy_slot_ttl.min(2) };
                 let tier_a_count = (lander.fanout + 1) / 2;
-                let is_tier_a = effective_ttl == 0 || lander.fanout <= 1 || idx < tier_a_count;
+                let is_tier_a = lander.fanout <= 1 || idx < tier_a_count;
                 let is_final_wave = !is_tier_a && idx + 1 == lander.fanout;
-                let variant_ttl = if is_tier_a {
+                let variant_ttl = if is_tier_a || effective_ttl == 0 {
                     0
-                } else if is_final_wave {
-                    effective_ttl.clamp(1, 2)
                 } else {
                     effective_ttl.clamp(1, 2)
                 };
@@ -268,6 +267,8 @@ impl LanderFanOut {
                 };
                 let delay_ms = if is_tier_a {
                     0
+                } else if is_kol_trigger {
+                    25
                 } else if is_final_wave {
                     95
                 } else {

@@ -175,9 +175,10 @@ export class ControlPlane extends EventEmitter {
     const kol = this.db.getKol(closed.kolId);
     if (!kol || !kol.enabled) return;
     const isPaper = closed.id.startsWith('cl_paper_');
-    const pool = this.rt?.closed ?? this.db.listClosed(500);
+    const sinceTs = Number(this.db.getMeta(`kol_breaker_since:${kol.id}`) ?? 0);
+    const pool = this.db.listClosed(500);
     const recent = pool
-      .filter((c) => c.kolId === closed.kolId && c.id.startsWith('cl_paper_') === isPaper)
+      .filter((c) => c.kolId === closed.kolId && c.id.startsWith('cl_paper_') === isPaper && c.closedAt >= sinceTs)
       .slice(0, 20);
     if (recent.length === 0) return;
     const wins = recent.filter((c) => c.proceedsSol > c.entrySol).length;
@@ -472,6 +473,8 @@ export class ControlPlane extends EventEmitter {
           this.cloud?.syncClosed(e.closed);
           this.recordPaperKolOutcome(e.closed);
           this.evaluateKolCircuitBreaker(e.closed);
+          const liveNet = e.closed.proceedsSol - e.closed.entrySol;
+          r.session = { ...r.session, realizedSol: +(r.session.realizedSol + liveNet).toFixed(6) };
           closedBatch.push(e.closed);
         } else {
           const nextMints = new Set(enriched.map((p) => p.mint));
@@ -807,6 +810,7 @@ export class ControlPlane extends EventEmitter {
     if (!cur) throw new HttpError(404, 'Unknown KOL');
     if (patch.pubkey && this.db.listKols().some((k) => k.pubkey === patch.pubkey && k.id !== id)) throw new HttpError(409, 'That wallet is already on the watchlist');
     const next: Kol = { ...cur, ...patch };
+    if (!cur.enabled && next.enabled) this.db.setMeta(`kol_breaker_since:${id}`, String(Date.now()));
     this.db.upsertKol(next);
     this.cloud?.syncKol(next);
     this.db.audit({ ...a, action: 'kol.update', target: id, detail: patch });

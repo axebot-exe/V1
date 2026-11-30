@@ -55,7 +55,12 @@ pub struct ExecutorService {
     mode_c_min_real_sol_lamports: AtomicU64,
 }
 
-const MINT_COOLDOWNS_FILE: &str = "/opt/whal-bot/.mint_cooldowns.json";
+fn mint_cooldowns_path() -> String {
+    std::env::var("WHAL_MINT_COOLDOWNS_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/opt/whal-bot/.mint_cooldowns.json".to_string())
+}
 
 impl ExecutorService {
     pub fn new(
@@ -94,7 +99,8 @@ impl ExecutorService {
 
     fn load_mint_cooldowns() -> dashmap::DashMap<PubkeyBytes, u64> {
         let map = dashmap::DashMap::new();
-        let Ok(raw) = std::fs::read_to_string(MINT_COOLDOWNS_FILE) else {
+        let path = mint_cooldowns_path();
+        let Ok(raw) = std::fs::read_to_string(&path) else {
             return map;
         };
         let Ok(parsed) = serde_json::from_str::<std::collections::HashMap<String, u64>>(&raw) else {
@@ -132,11 +138,25 @@ impl ExecutorService {
             }
         }
         if let Ok(json) = serde_json::to_string(&out) {
-            let tmp = format!("{MINT_COOLDOWNS_FILE}.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, MINT_COOLDOWNS_FILE);
-            }
+            let path = mint_cooldowns_path();
+            let uniq = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            std::thread::spawn(move || {
+                if let Some(parent) = std::path::Path::new(&path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = format!("{path}.{}.{uniq}.tmp", std::process::id());
+                if std::fs::write(&tmp, json).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            });
         }
+    }
+
+    pub fn clear_recent_buy_mint(&self, mint: &PubkeyBytes) {
+        self.recent_buy_mints.remove(mint);
     }
 
     pub fn set_mint_loss_cooldown_secs(&self, secs: u64) {
@@ -369,10 +389,6 @@ impl ExecutorService {
                 };
             }
         }
-        self.recent_buy_mints.insert(trigger.mint, now_ms);
-        if self.recent_buy_mints.len() > 2_000 {
-            self.recent_buy_mints.retain(|_, &mut t| now_ms.saturating_sub(t) < 1_800_000);
-        }
         let shadow = self.shadow_mode.load(Ordering::Relaxed);
         if shadow {
             let shadow_blocked = self
@@ -413,6 +429,10 @@ impl ExecutorService {
                     results: Vec::new(),
                 };
             }
+        }
+        self.recent_buy_mints.insert(trigger.mint, now_ms);
+        if self.recent_buy_mints.len() > 2_000 {
+            self.recent_buy_mints.retain(|_, &mut t| now_ms.saturating_sub(t) < 1_800_000);
         }
         let cfg = self.cfg.read().expect("executor config lock").clone();
         let variants = self.fanout.build_variants(

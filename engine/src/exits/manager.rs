@@ -354,6 +354,11 @@ impl ExitEngine {
             };
             if hit {
                 pos.fired_steps[idx] = true;
+                // On >=0.50 SOL runners where TWAP already trimmed remaining balance near the 42% moonbag floor,
+                // skip partial PnL-multiple ladder clips so the 40%-50% moonbag stays intact for +60%..+300% runs.
+                if step.sell_pct < 100 && pos.entry_price_sol >= 0.50 && rem_ratio <= 0.45 {
+                    continue;
+                }
                 return Some(ExitOrder {
                     mint: *mint,
                     sell_pct: step.sell_pct,
