@@ -1554,8 +1554,13 @@ impl SignalDetector {
                         launch.ix_accounts
                     };
 
-                    // Track A2 (Allowlisted Creator) or Non-SOL Quote Launch -> True Slot +0 immediate snipe!
-                    if is_allowlisted || launch.quote_mint != WSOL_MINT {
+                    // Track A1 (Non-SOL Quote CreateV2 with liquid PumpSwap route or pre-funded quote mint & <=5% dev buy)
+                    // OR Track A2 (Allowlisted Creator) -> True Slot +0 immediate snipe!
+                    let is_track_a1 = launch.quote_mint != WSOL_MINT
+                        && !launch.is_mayhem
+                        && (crate::executor::quote_pools::get_sol_quote_pool(&launch.quote_mint).is_some()
+                            || filter.allowed_quote_mints.contains(&launch.quote_mint));
+                    if is_allowlisted || is_track_a1 {
                         let opportunity_key =
                             compute_opportunity_key(&launch.mint, tx.slot, launch.strategy_id);
                         info!(

@@ -274,8 +274,17 @@ impl LanderFanOut {
                 // Tiny 100-lamport priority fee jitter per variant (Fhbh1D pattern: ~0.000007 SOL failed tx cost)
                 // so every signature is guaranteed distinct while 99.9% of the bribe stays in the conditional tip.
                 let mut v1_cfg = base_v1_cfg;
-                v1_cfg.priority_fee_lamports = v1_cfg
-                    .priority_fee_lamports
+                let base_prio = if lander.id == LanderId::Tpu {
+                    // Direct TPU pays 0 SWQoS tip -> dynamically scale priority fee instead of flat 1000 lamports.
+                    if is_tier_a {
+                        v1_cfg.priority_fee_lamports.max(150_000)
+                    } else {
+                        v1_cfg.priority_fee_lamports.max(75_000)
+                    }
+                } else {
+                    v1_cfg.priority_fee_lamports
+                };
+                v1_cfg.priority_fee_lamports = base_prio
                     .saturating_add(((lander_idx * 16 + idx) as u64) * 100);
 
                 let is_token_2022_mint = match trigger.venue {

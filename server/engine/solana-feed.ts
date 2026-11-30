@@ -841,7 +841,9 @@ export class SolanaLiveFeed {
     const slot = msg.slotOverride || this.cp.currentSlot() || this.lastSlot;
     if (msg.signature) this.cp.recordLaunchSig(msg.mint, msg.signature);
     const symbol = (msg.symbol || msg.mint.slice(0, 4)).trim().slice(0, 16);
-    const sizeSol = typeof msg.solAmount === 'number' && Number.isFinite(msg.solAmount) ? +msg.solAmount.toFixed(4) : 0;
+    // Guard against non-SOL raw token amounts (e.g. 5941.76 USDC/BONK units) being mislabeled as SOL.
+    const rawSolAmt = typeof msg.solAmount === 'number' && Number.isFinite(msg.solAmount) ? msg.solAmount : 0;
+    const sizeSol = rawSolAmt > 0 && rawSolAmt <= 500 ? +rawSolAmt.toFixed(4) : 0;
     const normImg = msg.image?.trim()
       ? (msg.image.trim().startsWith('ipfs://') ? `https://ipfs.io/ipfs/${msg.image.trim().slice(7)}` : msg.image.trim())
       : undefined;

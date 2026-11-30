@@ -147,7 +147,7 @@ export function StrategyTab() {
         <NumField path="strategy.default_kol_margin_sol" label="Default KOL balance-drop margin" unit="SOL" hint="Default 0.02 SOL. Per-wallet values on the watchlist override it." />
         <SlotRangeField path="strategy.buy_slot_ttl" label="Buy slot TTL" hint="Reject buys landing after trigger slot + max. Default +0 to +4." />
       </Section>
-      <Section title="Track B Launch Velocity & Cabal Gates" desc="Non-allowlisted SOL CreateV2 launches wait 1–10s for real buyer demand and cabal rejection. Allowlisted creators fire at true Slot +0.">
+      <Section title="Track A1 & Track B Launch Velocity / Cabal Gates" desc="Track A1 (non-SOL quote CreateV2 with liquid PumpSwap route & <=5% dev buy) and Track A2 (allowlisted creators) fire at true Slot +0. Standard SOL launches use Track B (1–10s cabal + velocity gate).">
         <NumField path="strategy.launch_gates.max_dev_buy_sol" label="Max dev buy" unit="SOL" hint="Rejects heavy dev-bundled traps (default 2.5 SOL). Farm-bot 0.98–1.03 SOL band is always skipped." />
         <NumField path="strategy.launch_gates.max_same_slot_buyers" label="Max same-slot buyers (cabal cap)" unit="buyers" hint="Rejects Jito cabal bundles with >= this many buyers in create_slot/+1 (default 3)." />
         <NumField path="strategy.launch_gates.min_organic_buyers" label="Min organic buyers" unit="buyers" hint="Unique post-bundle buyers required before firing (default 5)." />

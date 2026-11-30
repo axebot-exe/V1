@@ -225,7 +225,7 @@ export const DEFAULT_CONFIG: BotConfig = {
   strategy: {
     modes: { kol_backrun: true, pumpfun_create_snipe: false, creator_buyback: true, generic_quote_snipe: false },
     default_buy_sol: 0.5, min_buy_sol: 0.1, max_buy_sol: 8,
-    max_curve_reserve_sol: 60, slippage_bps: 800, default_kol_margin_sol: 0.02,
+    max_curve_reserve_sol: 30, slippage_bps: 1200, default_kol_margin_sol: 0.02,
     buy_slot_ttl: { min: 0, max: 4 },
     generic_quote_mints: [],
     launch_gates: {
@@ -264,7 +264,7 @@ export const DEFAULT_CONFIG: BotConfig = {
     fail_fast_sl_pct: 8,
     time_stop_secs: 45,
     twap_drip_pct: 15,
-    curve_floor: { enabled: false, min_real_sol_reserves_sol: 0.5 },
+    curve_floor: { enabled: true, min_real_sol_reserves_sol: 0.5 },
     sell_slot_ttl: { min: 7, max: 9 },
     auto_close_account: true,
   },

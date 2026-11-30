@@ -176,6 +176,51 @@ export function DiagnosticsView() {
     return out;
   }, [health, state, configValidation, clientErrors.length]);
 
+  const preLiveChecks = useMemo(() => {
+    const cfg = state.config?.config;
+    const geyserUrl = cfg?.network.geyser_grpc_url ?? '';
+    const geyserOk = Boolean(geyserUrl && !geyserUrl.includes('example-provider.com') && !geyserUrl.includes('example.net'));
+    const geyserTokenOk = Boolean(state.config?.secrets['network.geyser_token']?.set);
+    const nonces = state.config?.nonces ?? [];
+    const readyNonces = nonces.filter((n) => n.status === 'ready').length;
+    const keystoreOk = Boolean(state.config?.secrets['wallets.hot_wallet_keypair']?.set);
+    const solBal = state.balances.sol ?? 0;
+    const quoteCount = state.inventory.filter((i) => i.amount > 0).length;
+    const engineOnline = state.engineSource === 'bridge';
+    const recentSlots = state.closed.slice(0, 50).filter((c) => typeof c.slotDelta === 'number');
+    const slot0Pct = recentSlots.length > 0
+      ? Math.round((recentSlots.filter((c) => c.slotDelta === 0).length * 100) / recentSlots.length)
+      : 0;
+    return [
+      {
+        name: '1. Yellowstone Geyser gRPC + token',
+        status: (geyserOk && geyserTokenOk ? 'ok' : 'warn') as CheckStatus,
+        detail: geyserOk ? `${geyserUrl} · token ${geyserTokenOk ? 'set' : 'missing'}` : 'Still using placeholder (example-provider.com)',
+        href: '/settings#network',
+      },
+      {
+        name: '2. Durable Nonce pool (8 / 8)',
+        status: (readyNonces >= 8 ? 'ok' : 'warn') as CheckStatus,
+        detail: `${readyNonces} / ${nonces.length} ready (target 8 / 8 for multi-lander burst nonces)`,
+        href: '/settings#wallets',
+      },
+      {
+        name: '3. Hot wallet keystore & funding',
+        status: (keystoreOk && solBal >= 1.0 ? 'ok' : solBal <= 0.05 ? 'bad' : 'warn') as CheckStatus,
+        detail: `Keystore ${keystoreOk ? 'imported' : 'missing'} · ${solBal.toFixed(4)} SOL · ${quoteCount} funded quote asset(s)`,
+        href: '/wallets',
+      },
+      {
+        name: '4. Amsterdam (nlams) LocalShred co-location',
+        status: (engineOnline ? 'ok' : 'bad') as CheckStatus,
+        detail: engineOnline
+          ? `Connected · Slot +0 rate ${slot0Pct}% (last ${recentSlots.length} trades) · mode ${state.engine.status}`
+          : 'Rust whal-engine offline',
+        href: '/execution',
+      },
+    ];
+  }, [state]);
+
   const badCount = checks.filter((c) => c.status === 'bad').length;
   const warnCount = checks.filter((c) => c.status === 'warn').length;
 
@@ -191,6 +236,28 @@ export function DiagnosticsView() {
           </div>
         }
       />
+
+      {/* Pre-Live Ops Readiness Checklist */}
+      <Card className="mb-4">
+        <CardHeader title="Pre-live ops readiness checklist" meta={<span>Verify all 4 infrastructure gates before switching from SHADOW to RUNNING</span>} />
+        <ul className="divide-y divide-line">
+          {preLiveChecks.map((c) => (
+            <li key={c.name} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-sm">
+              <div className="flex items-center gap-3">
+                {c.status === 'ok'
+                  ? <Check className="size-4 text-emerald-400" aria-hidden />
+                  : <TriangleAlert className={cx('size-4', c.status === 'bad' ? 'text-rose-400' : 'text-amber-300')} aria-hidden />}
+                <span className="font-medium">{c.name}</span>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="text-xs text-fg2">{c.detail}</span>
+                <Link href={c.href} className="text-xs font-medium text-accent hover:underline">Configure</Link>
+                <Badge tone={c.status}>{c.status === 'ok' ? 'READY' : c.status === 'warn' ? 'PENDING' : 'BLOCKED'}</Badge>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </Card>
 
       {/* Health checklist */}
       <Card className="mb-4">

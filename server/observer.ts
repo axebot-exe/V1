@@ -213,15 +213,28 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
         paperNetSol: +pNet.toFixed(4),
         liveTrades: lRows.length,
         liveNetSol: +lNet.toFixed(4),
-        oversizedForWallet: walletSol > 0 && k.buySizeSol > Math.max(0.05, walletSol - 0.05),
+        oversizedForWallet: walletSol <= 0.05 || k.buySizeSol > Math.max(0.05, walletSol - 0.05),
       };
     });
 
   // Deterministic quant rules -> actionable improvement findings
   const findings: ObserverFinding[] = [];
 
+  // Rule 0: Unfunded / critically low hot wallet (0.000 SOL must still fire CRITICAL 10/10!)
+  if (walletSol <= 0.05) {
+    findings.push({
+      id: 'hot_wallet_unfunded',
+      severity: 'critical',
+      category: 'Risk & Sizing',
+      impactScore: 10,
+      title: `Hot wallet balance is ${walletSol.toFixed(3)} SOL — InsufficientFunds for live execution`,
+      evidence: `Live buys require >= ${(defaultBuySol + 0.06).toFixed(2)} SOL (trade size + SWQoS tips + ATA rent reserve), but hot wallet currently holds ${walletSol.toFixed(3)} SOL.`,
+      action: 'Fund the hot wallet with >= 1.0 SOL before switching from SHADOW to RUNNING.',
+    });
+  }
+
   // Rule 1: Oversized KOLs vs live wallet balance
-  const oversized = kolAudit.filter((k) => k.oversizedForWallet);
+  const oversized = walletSol > 0.05 ? kolAudit.filter((k) => k.oversizedForWallet) : [];
   if (oversized.length > 0) {
     findings.push({
       id: 'kol_oversized',
