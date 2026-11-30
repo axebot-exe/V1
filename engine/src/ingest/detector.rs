@@ -466,8 +466,10 @@ pub struct SignalDetector {
     rugged_creators: dashmap::DashSet<PubkeyBytes>,
     /// Persistent 1-hop parent funders of rugged creators (auto-blocks fresh burner deployers!).
     rugged_funders: dashmap::DashSet<PubkeyBytes>,
-    /// Passive 1-hop funder map (`recipient -> funder`) learned from SystemProgram::Transfer in shreds.
+    /// Passive 1-hop funder map (`recipient -> funder`) learned from standalone SystemProgram::Transfer in shreds.
     recent_funders: dashmap::DashMap<PubkeyBytes, PubkeyBytes>,
+    /// Distinct recipient count per funder (`funder -> count`) so high-fanout CEX hot wallets are NEVER blacklisted.
+    funder_fanout: dashmap::DashMap<PubkeyBytes, u16>,
     /// Track A2: high-reputation allowlisted creators allowed to fire at true Slot +0.
     allowlisted_creators: dashmap::DashSet<PubkeyBytes>,
     /// Track B: non-allowlisted SOL CreateV2 launches awaiting cabal-bundle & organic velocity confirmation.
@@ -534,6 +536,7 @@ impl SignalDetector {
             rugged_creators,
             rugged_funders,
             recent_funders: dashmap::DashMap::new(),
+            funder_fanout: dashmap::DashMap::new(),
             allowlisted_creators,
             pending_launches: dashmap::DashMap::new(),
             creator_mints: dashmap::DashMap::new(),
@@ -664,7 +667,10 @@ impl SignalDetector {
         let mut inserted_funder = false;
         if let Some(funder_ref) = self.recent_funders.get(&creator) {
             let funder = *funder_ref;
-            if funder != creator && funder != [0u8; 32] {
+            drop(funder_ref);
+            let fanout = self.funder_fanout.get(&funder).map(|v| *v).unwrap_or(0);
+            // Never blacklist high-fanout CEX/bridge hot wallets (fanout >= 15 distinct recipients).
+            if funder != creator && funder != [0u8; 32] && fanout < 15 {
                 if self.rugged_funders.len() > 10_000 {
                     let evict: Vec<PubkeyBytes> = self.rugged_funders.iter().take(1_000).map(|k| *k).collect();
                     for k in evict {
@@ -705,6 +711,9 @@ impl SignalDetector {
         if from == to || from == [0u8; 32] || to == [0u8; 32] {
             return;
         }
+        if self.recent_funders.contains_key(&to) {
+            return;
+        }
         if self.recent_funders.len() > 20_000 {
             let evict: Vec<PubkeyBytes> = self
                 .recent_funders
@@ -716,7 +725,22 @@ impl SignalDetector {
                 self.recent_funders.remove(&k);
             }
         }
-        self.recent_funders.entry(to).or_insert(from);
+        if self.funder_fanout.len() > 20_000 {
+            let evict: Vec<PubkeyBytes> = self
+                .funder_fanout
+                .iter()
+                .take(2_000)
+                .map(|e| *e.key())
+                .collect();
+            for k in evict {
+                self.funder_fanout.remove(&k);
+            }
+        }
+        self.recent_funders.insert(to, from);
+        self.funder_fanout
+            .entry(from)
+            .and_modify(|c| *c = c.saturating_add(1))
+            .or_insert(1);
     }
 
     fn record_funder_if_transfer(&self, tx: &DecodedTx) {

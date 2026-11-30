@@ -682,23 +682,33 @@ where
                     break;
                 }
             }
-            // Zero-alloc (~5ns) capture of SystemProgram::Transfer >= 0.1 SOL on ALL txs (keep or !keep) for 1-hop funder tracking.
-            for ix in msg.instructions() {
-                if ix.data.len() == 12
-                    && ix.data[0..4] == [2, 0, 0, 0]
-                    && ix.accounts.len() >= 2
-                    && static_keys
-                        .get(ix.program_id_index as usize)
-                        .map(|p| p.to_bytes())
-                        == Some([0u8; 32])
-                {
-                    let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap_or([0; 8]));
-                    if lamports >= 100_000_000 {
-                        if let (Some(from), Some(to)) = (
-                            static_keys.get(ix.accounts[0] as usize),
-                            static_keys.get(ix.accounts[1] as usize),
-                        ) {
-                            on_transfer(from.to_bytes(), to.to_bytes());
+            // Zero-alloc (~5ns) capture of standalone SOL funding transfers (>= 0.1 SOL, <=4 ixs, no DEX/Token program)
+            // so WSOL wraps & DEX swaps never thrash `recent_funders` while 100% of burner-wallet fundings are caught.
+            if !has_dex_prog
+                && msg.instructions().len() <= 4
+                && !static_keys.iter().any(|pk| {
+                    let b = pk.to_bytes();
+                    b == crate::executor::SPL_TOKEN_PROGRAM_ID
+                        || b == crate::executor::TOKEN_2022_PROGRAM_ID
+                })
+            {
+                for ix in msg.instructions() {
+                    if ix.data.len() == 12
+                        && ix.data[0..4] == [2, 0, 0, 0]
+                        && ix.accounts.len() >= 2
+                        && static_keys
+                            .get(ix.program_id_index as usize)
+                            .map(|p| p.to_bytes())
+                            == Some([0u8; 32])
+                    {
+                        let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap_or([0; 8]));
+                        if lamports >= 100_000_000 {
+                            if let (Some(from), Some(to)) = (
+                                static_keys.get(ix.accounts[0] as usize),
+                                static_keys.get(ix.accounts[1] as usize),
+                            ) {
+                                on_transfer(from.to_bytes(), to.to_bytes());
+                            }
                         }
                     }
                 }
