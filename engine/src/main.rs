@@ -1366,8 +1366,9 @@ async fn main() {
                         .get(&pos.mint)
                         .map(|&t| now_ms().saturating_sub(t) < 1_500)
                         .unwrap_or(false);
-                    if raw_tok_bal > 0 && price_sol > 0.0 && !sell_cooling_down {
-                        if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, true) {
+                    if raw_tok_bal > 0 && price_sol > 0.0 {
+                        if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, !sell_cooling_down) {
+                            if !sell_cooling_down {
                             last_sell_at.insert(pos.mint, now_ms());
                             info!(
                                 mint = %bs58::encode(&pos.mint).into_string(),
@@ -1413,6 +1414,7 @@ async fn main() {
                             tokio::spawn(async move {
                                 let _ = sell_exec.execute_sell(params).await;
                             });
+                            }
                         }
                     }
                     // Keep position visible in Active Positions until raw_tok_bal == 0 is confirmed on-chain!

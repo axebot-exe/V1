@@ -265,8 +265,8 @@ impl ExecutorService {
             }
         }
         self.recent_buy_mints.insert(trigger.mint, now_ms);
-        if self.recent_buy_mints.len() > 500 {
-            self.recent_buy_mints.retain(|_, &mut t| now_ms.saturating_sub(t) < 60_000);
+        if self.recent_buy_mints.len() > 2_000 {
+            self.recent_buy_mints.retain(|_, &mut t| now_ms.saturating_sub(t) < 1_800_000);
         }
         let shadow = self.shadow_mode.load(Ordering::Relaxed);
         if shadow {
