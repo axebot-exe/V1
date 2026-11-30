@@ -239,10 +239,13 @@ impl ExecutorService {
                 results: Vec::new(),
             };
         }
-        // Atomic in-flight dedupe: 60s on CreateV2 launches, 12s on KOL / Mode C Dev Buybacks
-        // so hot runners can be re-entered after a prior TP exit (still blocked while position is open).
-        let dedupe_ms: u64 = match trigger.kind {
-            TriggerKind::KolBuy { .. } => 12_000,
+        // Per-mint re-entry cooldown:
+        // - Mode C (creator_buyback): 30 min (prevents volume-bot 12s repeat farming like 5rMHZ x4)
+        // - Mode A (KOL): 5 min (prevents slow KOL DCA repeat entries like FsptC x5)
+        // - Mode B (Launch): 60s
+        let dedupe_ms: u64 = match &trigger.kind {
+            TriggerKind::KolBuy { kol_id, .. } if kol_id == "creator_buyback" => 1_800_000,
+            TriggerKind::KolBuy { .. } => 300_000,
             TriggerKind::ZeroBlockLaunch { .. } => 60_000,
         };
         let now_ms = SystemTime::now()

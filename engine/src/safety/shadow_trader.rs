@@ -26,6 +26,7 @@ use crate::ingest::types::{PubkeyBytes, TriggerEvent, TriggerKind, Venue, WSOL_M
 #[derive(Debug, Clone)]
 struct ShadowPosMeta {
     symbol: String,
+    entry_sol_with_fees: f64,
     proceeds_sol: f64,
     realized_sol: f64,
     trigger_slot: u64,
@@ -340,10 +341,19 @@ impl ShadowTrader {
                 let Some(buf) = vals.first().and_then(decode_b64_account) else {
                     return;
                 };
-                let Some((v_tokens, v_sol_lamports, _real_sol, complete)) = parse_pumpfun_curve(&buf) else {
+                let Some((v_tokens, v_sol_lamports, real_sol_lamports, complete)) = parse_pumpfun_curve(&buf) else {
                     return;
                 };
                 if complete || v_tokens <= 0.0 || v_sol_lamports == 0 {
+                    return;
+                }
+                // Mode C minimum liquidity floor (>= 3.0 SOL real reserves) so empty-curve volume bots never trigger 1.1s Liquidity floor!
+                if kol_id.as_deref() == Some("creator_buyback") && real_sol_lamports < 3_000_000_000 {
+                    debug!(
+                        mint = %bs58_pk(&trigger.mint),
+                        real_sol_lamports,
+                        "Shadow Mode C skipped: curve real_sol < 3.0 SOL minimum"
+                    );
                     return;
                 }
                 // Shield 2b: on-chain Pump.fun bonding-curve ceiling.
@@ -454,6 +464,7 @@ impl ShadowTrader {
                 trigger.mint,
                 ShadowPosMeta {
                     symbol: symbol.clone(),
+                    entry_sol_with_fees: entry_sol,
                     proceeds_sol: 0.0,
                     realized_sol: 0.0,
                     trigger_slot: trigger.trigger_slot,
@@ -476,7 +487,9 @@ impl ShadowTrader {
                     is_token_2022,
                     opened_at_secs: now_secs(),
                     opened_slot: landed_slot,
-                    entry_price_sol: entry_sol,
+                    // Match Live mode 1:1: pass pure `buy_sol` (excluding gas/tip) into ExitEngine so small buys
+                    // don't start -6% underwater and falsely trip Fail-fast SL! Full `entry_sol_with_fees` is reported in PnL.
+                    entry_price_sol: buy_sol,
                     token_balance: raw_tokens,
                     initial_tokens: tokens_ui,
                     peak_price_sol: post_price_sol,
@@ -513,7 +526,14 @@ impl ShadowTrader {
             return;
         };
         let reason = if let Some(ref kid) = pos.kol_id {
-            format!("Mirrored KOL sell ({kid}, 0-block)")
+            if kid == "creator_buyback" {
+                if let Some(cr) = pos.creator {
+                    self.detector.block_rugged_creator(cr);
+                }
+                "Dev dump instant exit (0-block)".to_string()
+            } else {
+                format!("Mirrored KOL sell ({kid}, 0-block)")
+            }
         } else {
             if let Some(cr) = pos.creator {
                 self.detector.block_rugged_creator(cr);
@@ -659,6 +679,10 @@ impl ShadowTrader {
             let trigger_slot = meta_owned.as_ref().map(|m| m.trigger_slot).unwrap_or(buy_slot);
             let slot_delta = buy_slot.saturating_sub(trigger_slot);
             let closed_at = now_ms();
+            let reported_entry = meta_owned
+                .as_ref()
+                .map(|m| m.entry_sol_with_fees)
+                .unwrap_or(pos.entry_price_sol);
             let closed = json!({
                 "id": format!("cl_paper_{}_{:x}", &m_str[..m_str.len().min(10)], closed_at),
                 "mint": m_str,
@@ -667,7 +691,7 @@ impl ShadowTrader {
                 "kolId": pos.kol_id,
                 "openedAt": pos.opened_at_secs * 1_000,
                 "closedAt": closed_at,
-                "entrySol": pos.entry_price_sol,
+                "entrySol": reported_entry,
                 "proceedsSol": total_proceeds_r,
                 "solUsd": 0.0,
                 "exitReason": reason,
@@ -852,7 +876,7 @@ impl ShadowTrader {
                     "kolId": pos.kol_id,
                     "openedAt": pos.opened_at_secs * 1_000,
                     "openedSlot": pos.opened_slot,
-                    "entrySol": pos.entry_price_sol,
+                    "entrySol": meta.as_ref().map(|m| m.entry_sol_with_fees).unwrap_or(pos.entry_price_sol),
                     "initialTokens": init_toks,
                     "tokens": ui_tokens,
                     "entryPrice": entry_price,

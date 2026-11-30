@@ -342,7 +342,7 @@ def propose_experiment(
         and dev_dump_net < -0.05
         and metrics["grossLoss"] > 0
         and abs(dev_dump_net) > metrics["grossLoss"] * 0.40
-        and cur_buy > max(0.10, effective_min_buy)
+        and cur_buy > effective_min_buy
         and not on_cooldown(state, "default_buy_sol")
     ):
         next_buy = round(max(effective_min_buy, cur_buy - 0.02), 3)
@@ -482,7 +482,7 @@ def run_cycle(api: ApiClient, state: dict[str, Any]) -> None:
         if exp is not None:
             # 1. Detect manual UI config edit mid-experiment -> abort cleanly without clobbering user edits!
             abort_reason: str | None = None
-            if exp["kind"] == "config" and cfg_ver != int(exp.get("configVersion", -1)):
+            if cfg_ver != int(exp.get("configVersion", -1)):
                 abort_reason = f"Manual config edit detected (exp v{exp.get('configVersion')} -> live v{cfg_ver})"
             elif exp["kind"] == "kol":
                 cur_kol = next((k for k in kols if k.get("id") == exp.get("kolId")), None)

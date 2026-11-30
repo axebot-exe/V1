@@ -1310,6 +1310,10 @@ async fn main() {
                                         }
                                     }
                                 }
+                                // Skip Pump.fun bonding-curve sells once curve has graduated (`complete == 1`) to avoid Custom(6005) spam.
+                                if pos.venue == Venue::PumpFun && buf.len() >= 49 && buf[48] == 1 {
+                                    (0.0, 0, 0)
+                                } else {
                                 let v_tokens = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8])) as f64 / 1e6;
                                 let v_sol = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
                                 let real_sol = if buf.len() >= 40 {
@@ -1319,6 +1323,7 @@ async fn main() {
                                 };
                                 let px = if v_tokens > 0.0 { (v_sol as f64 / 1e9) / v_tokens } else { 0.0 };
                                 (px, v_sol, real_sol)
+                                }
                             }
                             _ => (0.0, 30_000_000_000, 30_000_000_000),
                         }
@@ -1359,10 +1364,10 @@ async fn main() {
                     let ui_price = if price_sol > 0.0 { price_sol } else if init_toks > 0.0 { pos.entry_price_sol / init_toks } else { 0.0 };
                     let sell_cooling_down = last_sell_at
                         .get(&pos.mint)
-                        .map(|&t| now_ms().saturating_sub(t) < 1_000)
+                        .map(|&t| now_ms().saturating_sub(t) < 1_500)
                         .unwrap_or(false);
-                    if raw_tok_bal > 0 && price_sol > 0.0 {
-                        if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, !sell_cooling_down) {
+                    if raw_tok_bal > 0 && price_sol > 0.0 && !sell_cooling_down {
+                        if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, true) {
                             last_sell_at.insert(pos.mint, now_ms());
                             info!(
                                 mint = %bs58::encode(&pos.mint).into_string(),

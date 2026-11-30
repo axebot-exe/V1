@@ -516,6 +516,7 @@ impl ShredStreamIngestor {
                 now_us,
                 &batch.entries,
                 |from, to| self.detector.record_funder_pair(from, to),
+                |key| watchlist.contains_enabled(key),
                 |key, is_signer| {
                     // 1. Enabled KOL signer OR Mode C known creator/fee-sweeper (only when Mode C is enabled)
                     if is_signer
@@ -634,18 +635,20 @@ pub fn decode_bincode_entries_filtered<F>(
 where
     F: Fn(&PubkeyBytes, bool) -> bool,
 {
-    decode_bincode_entries_filtered_with_transfers(slot, received_at_us, bytes, |_, _| {}, keep_key)
+    decode_bincode_entries_filtered_with_transfers(slot, received_at_us, bytes, |_, _| {}, |_| false, keep_key)
 }
 
-pub fn decode_bincode_entries_filtered_with_transfers<T, F>(
+pub fn decode_bincode_entries_filtered_with_transfers<T, K, F>(
     slot: u64,
     received_at_us: u64,
     bytes: &[u8],
     on_transfer: T,
+    is_kol_signer: K,
     keep_key: F,
 ) -> (Vec<DecodedTx>, usize)
 where
     T: Fn(PubkeyBytes, PubkeyBytes),
+    K: Fn(&PubkeyBytes) -> bool,
     F: Fn(&PubkeyBytes, bool) -> bool,
 {
     let entries = match wincode::deserialize::<solana_entry::block_component::BlockComponent>(bytes) {
@@ -674,9 +677,9 @@ where
                 let is_sig = i < num_req_sigs;
                 if keep_key(&b, is_sig) {
                     keep = true;
-                    // Only trigger background ALT RPC fetches when a matched signer is in a DEX tx
-                    // (prevents 20k retail known_creators from flooding ALT_CACHE on unrelated Solana txs).
-                    if is_sig && has_dex_prog {
+                    // Always fetch missing ALTs for enabled watchlist KOLs (even if Pump.fun/PumpSwap lives inside the ALT!),
+                    // while still gating 20k retail known_creators on `has_dex_prog` to prevent ALT flood.
+                    if is_sig && (has_dex_prog || is_kol_signer(&b)) {
                         matched_signer = true;
                     }
                     break;

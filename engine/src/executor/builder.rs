@@ -1089,6 +1089,8 @@ mod tests {
             vec![
                 "advance_nonce",
                 "dedupe_check_and_lock",
+                "compute_budget_limit",
+                "compute_budget_price",
                 "create_account_with_seed_mutex",
                 "token_initialize_account3",
                 "program2_router_buy",

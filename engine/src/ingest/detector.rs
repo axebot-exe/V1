@@ -411,7 +411,7 @@ struct PendingLaunch {
     organic_net_inflow_lamports: i64,
 }
 
-const TRACK_B_TTL_US: u64 = 10_000_000;                  // 10s velocity window
+const TRACK_B_TTL_US: u64 = 20_000_000;                  // 20s velocity window
 const TRACK_B_MAX_SAME_SLOT_SPEND: u64 = 5_500_000_000;  // Gate 2: reject >5.5 SOL (~18% supply) in create_slot
 const RUGGED_DB_DEFAULT_PATH: &str = "/opt/whal-bot/.rugged_db.json";
 
@@ -789,8 +789,8 @@ impl SignalDetector {
                 } else if signer != entry.creator {
                     let spend = spend_raw.min(10_000_000_000);
                     entry.est_real_sol_lamports = entry.est_real_sol_lamports.saturating_add(spend);
-                    if tx.slot <= entry.create_slot.saturating_add(1) {
-                        // Gate 2: Same-slot / +1 cabal bundle tracking
+                    if tx.slot == entry.create_slot {
+                        // Gate 2: True same-slot (Slot +0) Jito cabal bundle tracking (excludes dev buy & public +1 snipers)
                         entry.same_slot_buyers.insert(signer);
                         entry.same_slot_spend_lamports =
                             entry.same_slot_spend_lamports.saturating_add(spend);
@@ -914,13 +914,20 @@ impl SignalDetector {
             }
         }
 
-        // 3. Router-wrapped buys & sells (Axiom/Photon/Trojan/Bloom/Padre) touching a pending launch mint
-        let has_close_account = tx.instructions.iter().any(|ix| {
-            (ix.program_id == crate::executor::SPL_TOKEN_PROGRAM_ID
-                || ix.program_id == crate::executor::TOKEN_2022_PROGRAM_ID)
+        // 3. Router-wrapped buys & sells (Axiom/Photon/Trojan/Bloom/Padre) touching a pending launch mint.
+        // Ignore WSOL-unwrapping CloseAccount when SyncNative (opcode 17) is present in the same buy tx!
+        let has_sync_native = tx.instructions.iter().any(|ix| {
+            ix.program_id == crate::executor::SPL_TOKEN_PROGRAM_ID
                 && ix.data.len() == 1
-                && ix.data[0] == 9
+                && ix.data[0] == 17
         });
+        let has_close_account = !has_sync_native
+            && tx.instructions.iter().any(|ix| {
+                (ix.program_id == crate::executor::SPL_TOKEN_PROGRAM_ID
+                    || ix.program_id == crate::executor::TOKEN_2022_PROGRAM_ID)
+                    && ix.data.len() == 1
+                    && ix.data[0] == 9
+            });
         let router_est_spend = tx
             .instructions
             .iter()
@@ -937,7 +944,7 @@ impl SignalDetector {
                 None
             })
             .max()
-            .unwrap_or(250_000_000);
+            .unwrap_or(400_000_000);
 
         for ix in &tx.instructions {
             if ix.program_id == PUMPFUN_PROGRAM_ID || !ix.accounts.contains(&PUMPFUN_PROGRAM_ID) {
@@ -1429,15 +1436,15 @@ impl SignalDetector {
                 }
             }
 
-            // Mode C validation: keep only genuine Creator / Fee-Sweeper Buybacks (>= 0.5 SOL, >5 slots after launch)
-            // and strip balance-drop Shield 2 (pre_balance = 0) for un-guarded Slot +0 execution (Fhbh1D HSPg7t8t pattern).
+            // Mode C validation: require genuine high-conviction Creator / Fee-Sweeper Buybacks
+            // (>= 1.5 SOL, >50 slots / ~20s after launch, never accept opaque sys_transfer_max == 0 dust/partial router sells!).
             if is_creator_buyback_mode && out.len() > out_start_idx {
                 let mut kept = Vec::new();
                 for mut ev in out.drain(out_start_idx..) {
                     let is_own_token_later = self
                         .creator_mints
                         .get(&(kol.pubkey, ev.mint))
-                        .map(|s| tx.slot > (*s).saturating_add(5))
+                        .map(|s| tx.slot > (*s).saturating_add(50))
                         .unwrap_or(false);
                     let is_fee_sweeper = self.fee_sweeper_mints.contains(&(kol.pubkey, ev.mint));
                     // Ignore small Jito/SWQoS tip transfers (<= 0.05 SOL) when measuring non-tip SOL transfer size.
@@ -1449,13 +1456,15 @@ impl SignalDetector {
                         .filter(|&lamports| lamports > 50_000_000)
                         .max()
                         .unwrap_or(0);
+                    const MODE_C_MIN_BUYBACK_LAMPORTS: u64 = 1_500_000_000; // 1.50 SOL (filters 0.5 SOL volume-bot loops)
                     let spend_ok = match &ev.kind {
                         TriggerKind::KolBuy { estimated_kol_spend, .. } => {
                             if found_direct {
-                                *estimated_kol_spend >= 500_000_000 || sys_transfer_max >= 500_000_000
+                                *estimated_kol_spend >= MODE_C_MIN_BUYBACK_LAMPORTS
+                                    || sys_transfer_max >= MODE_C_MIN_BUYBACK_LAMPORTS
                             } else {
-                                // Router/Jupiter WSOL buyback: accept if no non-tip SOL transfer (pure WSOL) OR transfer >= 0.5 SOL
-                                sys_transfer_max == 0 || sys_transfer_max >= 500_000_000
+                                // Never accept sys_transfer_max == 0 (catches dust buys & partial router sells with Shield 2 stripped!)
+                                sys_transfer_max >= MODE_C_MIN_BUYBACK_LAMPORTS
                             }
                         }
                         _ => false,
@@ -1615,7 +1624,7 @@ impl SignalDetector {
                                     dev_buy_lamports: bundled_dev_buy,
                                     est_real_sol_lamports: bundled_dev_buy,
                                     same_slot_buyers: HashSet::new(),
-                                    same_slot_spend_lamports: bundled_dev_buy,
+                                    same_slot_spend_lamports: 0,
                                     organic_buyers: HashSet::new(),
                                     organic_net_inflow_lamports: 0,
                                 },
@@ -1653,6 +1662,8 @@ impl SignalDetector {
         }
         if !filter.allowed_quote_mints.is_empty()
             && !filter.allowed_quote_mints.contains(&launch.quote_mint)
+            && !(filter.allowed_quote_mints.len() > 1
+                && crate::executor::quote_pools::get_sol_quote_pool(&launch.quote_mint).is_some())
         {
             return false;
         }
