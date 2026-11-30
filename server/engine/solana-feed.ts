@@ -167,8 +167,15 @@ function buildRpcEndpoints(rawUrl: string, apiKey: string | null): { httpUrl: st
   }
   try {
     const u = new URL(base);
-    if (apiKey && !u.searchParams.has('api-key') && u.hostname.includes('helius')) {
-      u.searchParams.set('api-key', apiKey);
+    if (apiKey) {
+      if (u.hostname.includes('alchemy.com')) {
+        if (!u.pathname.includes(apiKey)) {
+          const cleanPath = u.pathname.replace(/\/+$/, '');
+          u.pathname = cleanPath.endsWith('/v2') ? `${cleanPath}/${apiKey}` : `/v2/${apiKey}`;
+        }
+      } else if (!u.searchParams.has('api-key') && u.hostname.includes('helius')) {
+        u.searchParams.set('api-key', apiKey);
+      }
     }
     const httpUrl = u.toString();
     const ws = new URL(httpUrl);
@@ -857,8 +864,12 @@ export class SolanaLiveFeed {
       note: msg.name ? `${msg.name.slice(0, 28)} · live mainnet` : 'Live mainnet launch',
     };
 
-    this.cp.ingestExternalEvent({ type: 'kol_shred_detected', ts, slot, kolId: null, mint: ev.mint, symbol, venue: ev.venue });
-    this.cp.ingestExternalEvent({ type: 'burst_dispatched', ts, burst: ev }, msg.signature ?? null);
+    // When Rust LocalShred bridge is connected, Rust Track A2 / Track B is the single source of truth
+    // for Live signals — never flood Overview -> Live signals with raw unfiltered PumpPortal creates!
+    if (this.cp.engineSource !== 'bridge') {
+      this.cp.ingestExternalEvent({ type: 'kol_shred_detected', ts, slot, kolId: null, mint: ev.mint, symbol, venue: ev.venue });
+      this.cp.ingestExternalEvent({ type: 'burst_dispatched', ts, burst: ev }, msg.signature ?? null);
+    }
     const cfg = this.cp.configState().config;
     const withinCurve = !msg.vSolInBondingCurve || msg.vSolInBondingCurve <= cfg.strategy.max_curve_reserve_sol;
     // Selective quality launch filter: 0.5–5.0 SOL dev buy sweet spot + non-empty metadata (name, symbol, uri)
@@ -2009,6 +2020,38 @@ export class SolanaLiveFeed {
       ]);
       if (wsol !== null) this.wsolBalance = +wsol.toFixed(6);
       if (usdc !== null) this.usdcBalance = +usdc.toFixed(2);
+
+      // Populate live SPL + Token-2022 quote inventory for Treasury & Inventory view
+      const KNOWN_QUOTES: Array<{ mint: string; symbol: string; name: string; program: 'SPL' | 'Token-2022'; kind: 'xStock' | 'Stablecoin' | 'Meme' | 'Wrapped'; priceUsd: number }> = [
+        { mint: 'So11111111111111111111111111111111111111112', symbol: 'WSOL', name: 'Wrapped SOL', program: 'SPL', kind: 'Wrapped', priceUsd: this.solUsd || 0 },
+        { mint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', symbol: 'USDC', name: 'USD Coin', program: 'SPL', kind: 'Stablecoin', priceUsd: 1 },
+        { mint: 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263', symbol: 'BONK', name: 'Bonk', program: 'SPL', kind: 'Meme', priceUsd: 0 },
+        { mint: 'pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn', symbol: 'PUMP', name: 'Pump.fun', program: 'Token-2022', kind: 'Meme', priceUsd: 0 },
+      ];
+      const customQuotes = (this.cp.configState().config.strategy.generic_quote_mints ?? [])
+        .filter((m) => !KNOWN_QUOTES.some((q) => q.mint === m))
+        .slice(0, 6)
+        .map((m) => ({ mint: m, symbol: m.slice(0, 6), name: 'Quote Asset', program: 'Token-2022' as const, kind: 'xStock' as const, priceUsd: 0 }));
+      const quoteList = [...KNOWN_QUOTES, ...customQuotes];
+      const inv: Array<{ mint: string; symbol: string; name: string; program: 'SPL' | 'Token-2022'; kind: 'xStock' | 'Stablecoin' | 'Meme' | 'Wrapped'; amount: number; priceUsd: number }> = [];
+      for (const q of quoteList) {
+        const amt = q.mint === 'So11111111111111111111111111111111111111112'
+          ? (wsol ?? 0)
+          : q.mint === 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+            ? (usdc ?? 0)
+            : ((await sumSplMint(q.mint)) ?? 0);
+        if (amt > 0 || q.symbol === 'WSOL' || q.symbol === 'USDC') {
+          inv.push({ ...q, amount: +amt.toFixed(6) });
+        }
+      }
+      const snap = this.cp.snapshot();
+      this.cp.ingestExternalEvent({
+        type: 'treasury_updated',
+        ts: Date.now(),
+        sweeps: snap.sweeps,
+        inventory: inv,
+        rent: snap.rent,
+      });
     }
     this.emitBalances();
   }

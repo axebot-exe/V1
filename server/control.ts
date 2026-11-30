@@ -117,7 +117,12 @@ export class ControlPlane extends EventEmitter {
     if (!apiKey) return raw;
     try {
       const u = new URL(raw);
-      if (!u.searchParams.has('api-key') && !u.pathname.includes(apiKey)) {
+      if (u.hostname.includes('alchemy.com')) {
+        if (!u.pathname.includes(apiKey)) {
+          const cleanPath = u.pathname.replace(/\/+$/, '');
+          u.pathname = cleanPath.endsWith('/v2') ? `${cleanPath}/${apiKey}` : `/v2/${apiKey}`;
+        }
+      } else if (!u.searchParams.has('api-key') && !u.pathname.includes(apiKey)) {
         u.searchParams.set('api-key', apiKey);
       }
       return u.toString();

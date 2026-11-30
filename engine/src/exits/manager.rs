@@ -22,8 +22,11 @@ pub struct ExitPolicy {
     pub same_slot_take_profit_enabled: bool,
     pub same_slot_take_profit_pct: u64, // default 25%
     pub instant_tp_pct: u64,            // default 25% on +18% pop (1:1 with Paper Mode)
-    pub stop_loss_pct: f64,             // default 30% hard SL
-    pub trailing_stop_pct: f64,         // default 18% trailing drop from peak (arms at +30%)
+    pub stop_loss_pct: f64,             // default 16% hard SL
+    pub fail_fast_sl_pct: f64,          // default 8% fail-fast SL (3-12s); 0 disables
+    pub time_stop_secs: u64,            // default 45s dead-position time-stop; 0 disables
+    pub twap_drip_pct: u64,             // default 15% per 2s TWAP drip; 0 disables
+    pub trailing_stop_pct: f64,         // default 0% trailing drop from peak (arms at +30%)
     pub curve_floor_enabled: bool,
     pub min_liquidity_floor_lamports: u64,
     pub max_hold_secs: u64,             // default 1560s (26m moonbag hard cap)
@@ -37,6 +40,9 @@ impl Default for ExitPolicy {
             same_slot_take_profit_pct: 25,
             instant_tp_pct: 25,
             stop_loss_pct: 16.0,
+            fail_fast_sl_pct: 8.0,
+            time_stop_secs: 45,
+            twap_drip_pct: 15,
             trailing_stop_pct: 0.0,
             curve_floor_enabled: true,
             min_liquidity_floor_lamports: 10_000_000_000, // 10 SOL
@@ -201,18 +207,19 @@ impl ExitEngine {
             pos.breakeven_armed = true;
         }
 
-        // 1b. Fail-Fast Stop-Loss: dump 100% at -8% between 3–12s if momentum fails on Slot +0 entries
-        if held_secs >= 3
+        // 1b. Fail-Fast Stop-Loss: dump 100% at -fail_fast_sl_pct% between 3–12s if momentum fails
+        if policy.fail_fast_sl_pct > 0.0
+            && held_secs >= 3
             && held_secs <= 12
             && mult > 0.0
-            && mult <= 0.92
+            && mult <= 1.0 - policy.fail_fast_sl_pct / 100.0
             && pos.peak_price_sol < entry_unit_price * 1.10
         {
             return Some(ExitOrder {
                 mint: *mint,
                 sell_pct: 100,
                 close_account: true,
-                reason: "Fail-fast SL (-8%)",
+                reason: "Fail-fast SL",
             });
         }
 
@@ -252,8 +259,13 @@ impl ExitEngine {
             }
         }
 
-        // 3a. 45s dead-position time-stop (1:1 parity with 11-24 Paper Mode winner) for flat/dead positions (< +5% and never popped >= +18%)
-        if held_secs >= 45 && mult > 0.0 && mult < 1.05 && pos.peak_price_sol < entry_unit_price * 1.18 {
+        // 3a. Dead-position time-stop (default 45s) for flat/dead positions (< +5% and never popped >= +18%)
+        if policy.time_stop_secs > 0
+            && held_secs >= policy.time_stop_secs
+            && mult > 0.0
+            && mult < 1.05
+            && pos.peak_price_sol < entry_unit_price * 1.18
+        {
             return Some(ExitOrder {
                 mint: *mint,
                 sell_pct: 100,
@@ -302,14 +314,19 @@ impl ExitEngine {
         } else {
             1.0
         };
-        if pos.entry_price_sol >= 0.50 && pos.instant_tp_fired && mult >= 1.18 && rem_ratio > 0.32 {
+        if policy.twap_drip_pct > 0
+            && pos.entry_price_sol >= 0.50
+            && pos.instant_tp_fired
+            && mult >= 1.18
+            && rem_ratio > 0.32
+        {
             let mut twap = self.twap_state.entry(*mint).or_insert((pos.opened_at_secs, 0));
             let (last_drip, drips) = *twap;
             if drips < 6 && now_secs.saturating_sub(last_drip) >= 2 {
                 *twap = (now_secs, drips + 1);
                 return Some(ExitOrder {
                     mint: *mint,
-                    sell_pct: 15,
+                    sell_pct: policy.twap_drip_pct.min(100),
                     close_account: false,
                     reason: "TWAP drip (15%/2s)",
                 });

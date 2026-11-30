@@ -798,7 +798,7 @@ impl SignalDetector {
                         entry.same_slot_buyers.insert(signer);
                         entry.same_slot_spend_lamports =
                             entry.same_slot_spend_lamports.saturating_add(spend);
-                        if entry.same_slot_buyers.len() >= TRACK_B_MAX_SAME_SLOT_BUYERS
+                        if entry.same_slot_buyers.len() >= filter.max_same_slot_buyers.max(1)
                             || entry.same_slot_spend_lamports > TRACK_B_MAX_SAME_SLOT_SPEND
                         {
                             debug!(
@@ -815,13 +815,13 @@ impl SignalDetector {
                         entry.organic_net_inflow_lamports = entry
                             .organic_net_inflow_lamports
                             .saturating_add(spend as i64);
-                        if entry.organic_buyers.len() >= TRACK_B_MIN_ORGANIC_BUYERS
-                            && entry.organic_net_inflow_lamports >= TRACK_B_MIN_ORGANIC_NET_SOL
-                            && entry.est_real_sol_lamports <= TRACK_B_MAX_REAL_SOL
+                        if entry.organic_buyers.len() >= filter.min_organic_buyers.max(1)
+                            && entry.organic_net_inflow_lamports >= filter.min_organic_net_lamports
+                            && entry.est_real_sol_lamports <= filter.max_real_sol_lamports
                         {
                             fire_launch = Some(entry.clone());
                             to_remove.push(mint);
-                        } else if entry.est_real_sol_lamports > TRACK_B_MAX_REAL_SOL {
+                        } else if entry.est_real_sol_lamports > filter.max_real_sol_lamports {
                             to_remove.push(mint);
                         }
                     }
@@ -1523,6 +1523,7 @@ impl SignalDetector {
                         }
                     }
                     let is_allowlisted = self.allowlisted_creators.contains(&launch.creator)
+                        || filter.allowlisted_creators.contains(&launch.creator)
                         || self.watchlist.contains_enabled(&launch.creator);
                     if !is_allowlisted {
                         if !self.matches_launch_filter(&launch, bundled_dev_buy, &filter) {

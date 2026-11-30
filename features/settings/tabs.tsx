@@ -55,6 +55,11 @@ export function NetworkTab() {
         <ListField path="network.rpc_backup_urls" label="Backup RPC URLs" hint="One per line, tried in order. Up to 4." placeholder="https://backup-1…" rows={3} />
       </Section>
       <Section title="Ingestion" desc="Account updates from Geyser and raw shreds from ShredStream.">
+        {(useForm().draft.network.geyser_grpc_url.includes('example-provider.com') || useForm().draft.network.geyser_grpc_url.includes('example.net')) && (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+            <strong>Geyser placeholder detected:</strong> replace <code className="font-mono">example-provider.com</code> with your live Yellowstone Geyser gRPC endpoint before trading large size.
+          </div>
+        )}
         <TextField path="network.geyser_grpc_url" label="Geyser gRPC endpoint" placeholder="https://…:443" mono />
         <SecretField id="network.geyser_token" />
         <NumField path="network.slot_clock_offset_ms" label="Slot-clock offset" unit="ms" hint="Correction applied to local slot timing (−2000 to 2000)." />
@@ -140,6 +145,14 @@ export function StrategyTab() {
         <NumField path="strategy.slippage_bps" label="Buy slippage" unit="bps" hint={`${(draft.strategy.slippage_bps / 100 || 0).toFixed(2)}%`} />
         <NumField path="strategy.default_kol_margin_sol" label="Default KOL balance-drop margin" unit="SOL" hint="Default 0.02 SOL. Per-wallet values on the watchlist override it." />
         <SlotRangeField path="strategy.buy_slot_ttl" label="Buy slot TTL" hint="Reject buys landing after trigger slot + max. Default +0 to +4." />
+      </Section>
+      <Section title="Track B Launch Velocity & Cabal Gates" desc="Non-allowlisted SOL CreateV2 launches wait 1–10s for real buyer demand and cabal rejection. Allowlisted creators fire at true Slot +0.">
+        <NumField path="strategy.launch_gates.max_dev_buy_sol" label="Max dev buy" unit="SOL" hint="Rejects heavy dev-bundled traps (default 2.5 SOL). Farm-bot 0.98–1.03 SOL band is always skipped." />
+        <NumField path="strategy.launch_gates.max_same_slot_buyers" label="Max same-slot buyers (cabal cap)" unit="buyers" hint="Rejects Jito cabal bundles with >= this many buyers in create_slot/+1 (default 3)." />
+        <NumField path="strategy.launch_gates.min_organic_buyers" label="Min organic buyers" unit="buyers" hint="Unique post-bundle buyers required before firing (default 5)." />
+        <NumField path="strategy.launch_gates.min_organic_net_sol" label="Min organic net inflow" unit="SOL" hint="Net organic SOL inflow required within 10s (default 3.0 SOL)." />
+        <NumField path="strategy.launch_gates.max_real_sol" label="Max real SOL at trigger" unit="SOL" hint="Skip if curve already ran past this depth (default 30 SOL)." />
+        <ListField path="strategy.launch_gates.allowlisted_creators" label="Track A2 allowlisted creators (Slot +0)" hint="Trusted deployer pubkeys that bypass Track B velocity gates and fire at Slot +0. One per line." rows={3} />
       </Section>
       {draft.strategy.modes.generic_quote_snipe && (
         <Section title="Generic-quote mints">
@@ -240,7 +253,10 @@ export function ExitsTab() {
       </Section>
       <Ladder />
       <Section title="Risk controls">
-        <NumField path="exits.stop_loss_pct" label="Stop-loss" unit="% below entry" nullable />
+        <NumField path="exits.stop_loss_pct" label="Hard stop-loss" unit="% below entry" nullable />
+        <NumField path="exits.fail_fast_sl_pct" label="Fail-fast stop-loss (3–12s)" unit="% below entry" hint="Exits early dumps within 3–12s before hard SL. Default 8%. 0 disables." />
+        <NumField path="exits.time_stop_secs" label="Dead-token time-stop" unit="s" hint="Exits flat/dead launches that never hit +18% (default 45s). 0 disables." />
+        <NumField path="exits.twap_drip_pct" label="Exponential TWAP drip" unit="% / 2s" hint="Clips remaining balance every 2s on >=0.5 SOL runners above +18% (default 15%). 0 disables." />
         <NumField path="exits.trailing_stop_pct" label="Trailing stop" unit="% from peak" nullable />
         <SlotRangeField path="exits.sell_slot_ttl" label="Sell slot TTL" hint="Lighthouse slot assertion on sells. Default +7 to +9." />
         <ToggleField path="exits.curve_floor.enabled" label="Bonding-curve reserve floor check" desc="Lighthouse assertion on real_sol_reserves before selling." />

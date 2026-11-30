@@ -314,6 +314,15 @@ fn apply_bridge_exits(cmd: &Value, exits: &ExitEngine) {
     if let Some(v) = ex.get("stop_loss_pct").and_then(|v| v.as_f64()) {
         policy.stop_loss_pct = v.clamp(0.0, 99.0);
     }
+    if let Some(v) = ex.get("fail_fast_sl_pct").and_then(|v| v.as_f64()) {
+        policy.fail_fast_sl_pct = v.clamp(0.0, 50.0);
+    }
+    if let Some(v) = ex.get("time_stop_secs").and_then(|v| v.as_u64()) {
+        policy.time_stop_secs = v.min(600);
+    }
+    if let Some(v) = ex.get("twap_drip_pct").and_then(|v| v.as_u64()) {
+        policy.twap_drip_pct = v.min(50);
+    }
     if let Some(ts) = ex.get("trailing_stop_pct") {
         if ts.is_null() {
             policy.trailing_stop_pct = 0.0;
@@ -369,6 +378,29 @@ fn apply_bridge_launch_filter(cmd: &Value, detector: &SignalDetector) {
     }
     if let Some(sol) = cfg.pointer("/strategy/default_buy_sol").and_then(|v| v.as_f64()) {
         filter.default_buy_lamports = (sol.clamp(0.01, 50.0) * 1_000_000_000.0) as u64;
+    }
+    if let Some(lg) = cfg.pointer("/strategy/launch_gates") {
+        if let Some(sol) = lg.get("max_dev_buy_sol").and_then(|v| v.as_f64()) {
+            filter.max_dev_buy_lamports = (sol.clamp(0.1, 20.0) * 1_000_000_000.0) as u64;
+        }
+        if let Some(v) = lg.get("max_same_slot_buyers").and_then(|v| v.as_u64()) {
+            filter.max_same_slot_buyers = (v as usize).clamp(1, 20);
+        }
+        if let Some(v) = lg.get("min_organic_buyers").and_then(|v| v.as_u64()) {
+            filter.min_organic_buyers = (v as usize).clamp(1, 50);
+        }
+        if let Some(sol) = lg.get("min_organic_net_sol").and_then(|v| v.as_f64()) {
+            filter.min_organic_net_lamports = (sol.clamp(0.1, 100.0) * 1_000_000_000.0) as i64;
+        }
+        if let Some(sol) = lg.get("max_real_sol").and_then(|v| v.as_f64()) {
+            filter.max_real_sol_lamports = (sol.clamp(5.0, 85.0) * 1_000_000_000.0) as u64;
+        }
+        if let Some(arr) = lg.get("allowlisted_creators").and_then(|v| v.as_array()) {
+            filter.allowlisted_creators = arr
+                .iter()
+                .filter_map(|x| x.as_str().and_then(|s| pubkey_from_bs58(s.trim()).ok()))
+                .collect();
+        }
     }
     let generic_en = cfg
         .pointer("/strategy/modes/generic_quote_snipe")

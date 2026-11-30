@@ -54,7 +54,6 @@ function buildImageCandidates(image?: string, mint?: string): string[] {
     }
   }
   if (mint && mint.length >= 32) {
-    add(`https://dd.dexscreener.com/ds-data/tokens/solana/${mint}.png`);
     add(`https://images.pump.fun/coin-image/${mint}`);
   }
   return out;

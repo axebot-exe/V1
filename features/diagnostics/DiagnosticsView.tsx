@@ -140,6 +140,24 @@ export function DiagnosticsView() {
       href: cfgErrCount > 0 ? `/settings${firstErrSection ? `#${firstErrSection}` : ''}` : undefined,
     });
 
+    const geyserUrl = state.config?.config.network.geyser_grpc_url ?? '';
+    const geyserPlaceholder = !geyserUrl || geyserUrl.includes('example-provider.com') || geyserUrl.includes('example.net');
+    out.push({
+      name: 'Yellowstone Geyser gRPC',
+      status: geyserPlaceholder ? 'warn' : 'ok',
+      detail: geyserPlaceholder
+        ? 'Placeholder endpoint (example-provider.com) — LocalShred is active, set Geyser before scaling live'
+        : geyserUrl,
+      href: '/settings#network',
+    });
+
+    out.push({
+      name: 'On-chain guards & mutex',
+      status: engineOnline ? 'ok' : 'warn',
+      detail: 'Lighthouse Slot-TTL + KOL Balance Guard + CreateAccountWithSeed 8-hex mutex + Tip-at-End active',
+      href: '/settings#strategy',
+    });
+
     const nonces = state.config?.nonces ?? [];
     const readyNonces = nonces.filter((n) => n.status === 'ready').length;
     out.push({

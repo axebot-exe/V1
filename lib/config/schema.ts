@@ -66,6 +66,22 @@ export const WalletsSchema = z.object({
   if (!w.nonce_auto_create && w.nonce_accounts.length === 0) ctx.addIssue({ code: 'custom', path: ['nonce_accounts'], message: 'Add at least one nonce account or enable Auto-create' });
 });
 
+export const LaunchGatesSchema = z.object({
+  max_dev_buy_sol: sol(0.1, 20).default(2.5),
+  max_same_slot_buyers: int(1, 20, ' buyers').default(3),
+  min_organic_buyers: int(1, 50, ' buyers').default(5),
+  min_organic_net_sol: sol(0.1, 100).default(3),
+  max_real_sol: sol(5, 85).default(30),
+  allowlisted_creators: z.array(pubkey).max(64).default([]),
+}).default({
+  max_dev_buy_sol: 2.5,
+  max_same_slot_buyers: 3,
+  min_organic_buyers: 5,
+  min_organic_net_sol: 3,
+  max_real_sol: 30,
+  allowlisted_creators: [],
+});
+
 export const StrategySchema = z.object({
   modes: z.object({ kol_backrun: z.boolean(), pumpfun_create_snipe: z.boolean(), creator_buyback: z.boolean().default(true), generic_quote_snipe: z.boolean() }),
   default_buy_sol: sol(0.01, 100),
@@ -76,6 +92,7 @@ export const StrategySchema = z.object({
   default_kol_margin_sol: sol(0.000_001, 10),
   buy_slot_ttl: slotRange(16),
   generic_quote_mints: z.array(pubkey).max(64),
+  launch_gates: LaunchGatesSchema,
 }).superRefine((s, ctx) => {
   if (s.min_buy_sol > s.max_buy_sol) ctx.addIssue({ code: 'custom', path: ['max_buy_sol'], message: 'Max must be ≥ min' });
   if (s.default_buy_sol < s.min_buy_sol || s.default_buy_sol > s.max_buy_sol) ctx.addIssue({ code: 'custom', path: ['default_buy_sol'], message: 'Default must sit between min and max' });
@@ -124,6 +141,9 @@ export const ExitsSchema = z.object({
   ladder: z.array(LadderStep).max(8, 'At most 8 steps'),
   stop_loss_pct: z.number().min(0).max(99, 'At most 99%').nullable(),
   trailing_stop_pct: z.number().min(0).max(99, 'At most 99%').nullable(),
+  fail_fast_sl_pct: z.number().min(0, '0% disables it').max(50).default(8),
+  time_stop_secs: int(0, 600, ' s').default(45),
+  twap_drip_pct: z.number().min(0, '0% disables it').max(50).default(15),
   curve_floor: z.object({ enabled: z.boolean(), min_real_sol_reserves_sol: sol(0, 100_000) }),
   sell_slot_ttl: slotRange(64),
   auto_close_account: z.boolean(),
@@ -208,6 +228,14 @@ export const DEFAULT_CONFIG: BotConfig = {
     max_curve_reserve_sol: 60, slippage_bps: 800, default_kol_margin_sol: 0.02,
     buy_slot_ttl: { min: 0, max: 4 },
     generic_quote_mints: [],
+    launch_gates: {
+      max_dev_buy_sol: 2.5,
+      max_same_slot_buyers: 3,
+      min_organic_buyers: 5,
+      min_organic_net_sol: 3,
+      max_real_sol: 30,
+      allowlisted_creators: [],
+    },
   },
   landers: {
     providers: {
@@ -231,9 +259,12 @@ export const DEFAULT_CONFIG: BotConfig = {
       { sell_pct: 33, trigger: { kind: 'pnl_multiple', value: 3 } },
       { sell_pct: 100, trigger: { kind: 'time_secs', value: 1_800 } },
     ],
-    stop_loss_pct: 30,
+    stop_loss_pct: 14,
     trailing_stop_pct: null,
-    curve_floor: { enabled: true, min_real_sol_reserves_sol: 5 },
+    fail_fast_sl_pct: 8,
+    time_stop_secs: 45,
+    twap_drip_pct: 15,
+    curve_floor: { enabled: false, min_real_sol_reserves_sol: 0.5 },
     sell_slot_ttl: { min: 7, max: 9 },
     auto_close_account: true,
   },

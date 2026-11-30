@@ -327,7 +327,7 @@ export function WalletsView() {
   const hotWallet = state.config?.config.wallets.hot_wallet_pubkey || null;
   const sweepEnabled = state.config?.config.treasury.sweep_enabled ?? false;
   const paperBuySol = state.config?.config.strategy.default_buy_sol ?? 1;
-  const paperOpen = state.positions.filter((p) => p.id.startsWith('paper_'));
+  const paperOpen = isShadow ? state.positions.filter((p) => p.id.startsWith('paper_')) : [];
   const paperOpenVal = paperOpen.reduce((a, p) => a + p.tokens * p.price, 0);
   const paperEquitySol = computePaperEquitySol(state, paperStartSol, paperResetAt);
 

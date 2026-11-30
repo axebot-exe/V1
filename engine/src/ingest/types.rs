@@ -89,7 +89,27 @@ pub struct LaunchFilterConfig {
     /// Mode C: 0-block Creator / Fee-Sweeper Buyback backrun engine (Fhbh1D HSPg7t8t pattern).
     #[serde(default = "default_true")]
     pub creator_buyback_enabled: bool,
+    /// Track B Gate 2: reject launches with >= max_same_slot_buyers in create_slot/+1.
+    #[serde(default = "default_max_same_slot_buyers")]
+    pub max_same_slot_buyers: usize,
+    /// Track B Gate 5: min unique post-bundle organic buyers required before firing.
+    #[serde(default = "default_min_organic_buyers")]
+    pub min_organic_buyers: usize,
+    /// Track B Gate 5: min net organic SOL inflow (lamports) required within 10s.
+    #[serde(default = "default_min_organic_net_lamports")]
+    pub min_organic_net_lamports: i64,
+    /// Track B Gate 5: max estimated real SOL reserves (lamports) at trigger time.
+    #[serde(default = "default_max_real_sol_lamports")]
+    pub max_real_sol_lamports: u64,
+    /// Track A2: allowlisted creator pubkeys synced from Settings UI (bypass Track B -> true Slot +0).
+    #[serde(default)]
+    pub allowlisted_creators: Vec<PubkeyBytes>,
 }
+
+fn default_max_same_slot_buyers() -> usize { 3 }
+fn default_min_organic_buyers() -> usize { 5 }
+fn default_min_organic_net_lamports() -> i64 { 3_000_000_000 }
+fn default_max_real_sol_lamports() -> u64 { 30_000_000_000 }
 
 fn default_true() -> bool {
     true
@@ -113,6 +133,11 @@ impl Default for LaunchFilterConfig {
             require_metadata_uri: true,
             default_buy_lamports: 50_000_000,       // 0.05 SOL safe default until config.apply syncs
             creator_buyback_enabled: true,
+            max_same_slot_buyers: 3,
+            min_organic_buyers: 5,
+            min_organic_net_lamports: 3_000_000_000,
+            max_real_sol_lamports: 30_000_000_000,
+            allowlisted_creators: Vec::new(),
         }
     }
 }
