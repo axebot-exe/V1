@@ -173,7 +173,7 @@ function buildRpcEndpoints(rawUrl: string, apiKey: string | null): { httpUrl: st
           const cleanPath = u.pathname.replace(/\/+$/, '');
           u.pathname = cleanPath.endsWith('/v2') ? `${cleanPath}/${apiKey}` : `/v2/${apiKey}`;
         }
-      } else if (!u.searchParams.has('api-key') && u.hostname.includes('helius')) {
+      } else if (!u.searchParams.has('api-key') && !u.pathname.includes(apiKey)) {
         u.searchParams.set('api-key', apiKey);
       }
     }
