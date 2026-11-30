@@ -55,6 +55,7 @@ export class ControlPlane extends EventEmitter {
   private savedSession: EngineRuntime['session'] | null = null;
   private liveChain = { slot: 0, shredLatencyMs: 0, nonces: { ready: 0, total: 0 }, ring: { used: 0, size: 64 } };
   private liveBalances = { sol: 0, wsol: 0, usdc: 0, solUsd: 0 };
+  private liveInventory: EngineRuntime['inventory'] = [];
   private cfg: { version: number; config: BotConfig; updatedAt: number };
   private burnSamples: [number, number][] = [];
   private tripped = new Set<Breaker>();
@@ -74,6 +75,13 @@ export class ControlPlane extends EventEmitter {
     if (typeof latest.config.strategy?.modes?.creator_buyback !== 'boolean') {
       latest.config.strategy.modes.creator_buyback = true;
     }
+    latest.config.strategy.launch_gates = {
+      ...DEFAULT_CONFIG.strategy.launch_gates,
+      ...(latest.config.strategy.launch_gates ?? {}),
+    };
+    latest.config.exits.fail_fast_sl_pct ??= DEFAULT_CONFIG.exits.fail_fast_sl_pct;
+    latest.config.exits.time_stop_secs ??= DEFAULT_CONFIG.exits.time_stop_secs;
+    latest.config.exits.twap_drip_pct ??= DEFAULT_CONFIG.exits.twap_drip_pct;
     this.cfg = { version: latest.version, config: latest.config, updatedAt: latest.createdAt };
     db.clearPendingRestart();
     if (db.listKols().length === 0) {
@@ -241,6 +249,9 @@ export class ControlPlane extends EventEmitter {
       if (this.liveBalances.sol > 0 || this.liveBalances.solUsd > 0) {
         freshRt.balances = { ...freshRt.balances, ...this.liveBalances };
       }
+      if (freshRt.inventory.length === 0 && this.liveInventory.length > 0) {
+        freshRt.inventory = this.liveInventory;
+      }
     }
     this.rt = freshRt;
     this.savedPaperPositions = [];
@@ -269,6 +280,9 @@ export class ControlPlane extends EventEmitter {
         if (this.savedSession) next.session = this.savedSession;
         if (this.liveBalances.sol > 0 || this.liveBalances.solUsd > 0) {
           next.balances = { ...next.balances, ...this.liveBalances };
+        }
+        if (next.inventory.length === 0 && this.liveInventory.length > 0) {
+          next.inventory = this.liveInventory;
         }
       }
       this.rt = next;
@@ -642,6 +656,9 @@ export class ControlPlane extends EventEmitter {
     } else if (e.type === 'burst_dispatched') {
       if (this.rt && now - this.lastEngineBurstAt < 10_000) return;
       this.db.insertBurst(e.burst, winningSig);
+    } else if (e.type === 'treasury_updated') {
+      this.liveInventory = e.inventory;
+      if (this.rt) this.rt.inventory = e.inventory;
     }
     this.publish(e);
   }
@@ -657,7 +674,7 @@ export class ControlPlane extends EventEmitter {
       kols: [],
       landers: [],
       sweeps: [],
-      inventory: [],
+      inventory: this.liveInventory,
       rent: { accountsClosed: 0, reclaimedSol: 0, openSeededAccounts: 0, rentPerAccountSol: 0.00203928 },
       session: { startedAt: this.startedAt, bursts: 0, fills: 0, txSent: 0, realizedSol: 0 },
       nonces: [],

@@ -45,7 +45,8 @@ export function SecretField({ id }: { id: string }) {
 
 // ---------- 1. network ----------
 export function NetworkTab() {
-
+  const { draft } = useForm();
+  const geyserUrl = draft.network.geyser_grpc_url ?? '';
   return (
     <div className="grid gap-5">
       <Section title="RPC" desc="Credentials never go in URLs. Put API keys in the RPC API key secret; the engine sends it as a header.">
@@ -55,7 +56,7 @@ export function NetworkTab() {
         <ListField path="network.rpc_backup_urls" label="Backup RPC URLs" hint="One per line, tried in order. Up to 4." placeholder="https://backup-1…" rows={3} />
       </Section>
       <Section title="Ingestion" desc="Account updates from Geyser and raw shreds from ShredStream.">
-        {(useForm().draft.network.geyser_grpc_url.includes('example-provider.com') || useForm().draft.network.geyser_grpc_url.includes('example.net')) && (
+        {(geyserUrl.includes('example-provider.com') || geyserUrl.includes('example.net')) && (
           <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
             <strong>Geyser placeholder detected:</strong> replace <code className="font-mono">example-provider.com</code> with your live Yellowstone Geyser gRPC endpoint before trading large size.
           </div>

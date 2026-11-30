@@ -143,7 +143,7 @@ export const ExitsSchema = z.object({
   trailing_stop_pct: z.number().min(0).max(99, 'At most 99%').nullable(),
   fail_fast_sl_pct: z.number().min(0, '0% disables it').max(50).default(8),
   time_stop_secs: int(0, 600, ' s').default(45),
-  twap_drip_pct: z.number().min(0, '0% disables it').max(50).default(15),
+  twap_drip_pct: int(0, 50, '%').default(15),
   curve_floor: z.object({ enabled: z.boolean(), min_real_sol_reserves_sol: sol(0, 100_000) }),
   sell_slot_ttl: slotRange(64),
   auto_close_account: z.boolean(),

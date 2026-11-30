@@ -270,7 +270,7 @@ impl ExitEngine {
                 mint: *mint,
                 sell_pct: 100,
                 close_account: true,
-                reason: "Time-stop (45s)",
+                reason: "Time-stop",
             });
         }
 
@@ -328,7 +328,7 @@ impl ExitEngine {
                     mint: *mint,
                     sell_pct: policy.twap_drip_pct.min(100),
                     close_account: false,
-                    reason: "TWAP drip (15%/2s)",
+                    reason: "TWAP drip",
                 });
             }
         }

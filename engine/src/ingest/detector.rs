@@ -412,11 +412,7 @@ struct PendingLaunch {
 }
 
 const TRACK_B_TTL_US: u64 = 10_000_000;                  // 10s velocity window
-const TRACK_B_MAX_SAME_SLOT_BUYERS: usize = 3;           // Gate 2: reject >=3 same-slot cabal buyers
 const TRACK_B_MAX_SAME_SLOT_SPEND: u64 = 5_500_000_000;  // Gate 2: reject >5.5 SOL (~18% supply) in create_slot
-const TRACK_B_MIN_ORGANIC_BUYERS: usize = 5;             // Gate 5: >=5 unique organic buyers
-const TRACK_B_MIN_ORGANIC_NET_SOL: i64 = 3_000_000_000;  // Gate 5: >=3.0 SOL net organic inflow
-const TRACK_B_MAX_REAL_SOL: u64 = 30_000_000_000;        // Gate 5: <=30 SOL real reserves (not late)
 const RUGGED_DB_DEFAULT_PATH: &str = "/opt/whal-bot/.rugged_db.json";
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
