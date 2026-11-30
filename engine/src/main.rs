@@ -395,7 +395,9 @@ fn apply_bridge_launch_filter(cmd: &Value, detector: &SignalDetector, executor: 
             filter.min_organic_net_lamports = (sol.clamp(0.1, 100.0) * 1_000_000_000.0) as i64;
         }
         if let Some(sol) = lg.get("max_real_sol").and_then(|v| v.as_f64()) {
-            filter.max_real_sol_lamports = (sol.clamp(5.0, 85.0) * 1_000_000_000.0) as u64;
+            let lam = (sol.clamp(5.0, 85.0) * 1_000_000_000.0) as u64;
+            filter.max_real_sol_lamports = lam;
+            executor.set_launch_max_real_sol_lamports(lam);
         }
         if let Some(sol) = lg.get("mode_c_min_real_sol").and_then(|v| v.as_f64()) {
             executor.set_mode_c_min_real_sol_lamports((sol.clamp(0.5, 30.0) * 1_000_000_000.0) as u64);

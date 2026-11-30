@@ -295,6 +295,7 @@ pub fn build_venue_cpi_accounts(
 pub struct TxBuilder {
     pub programs: ProgramIds,
     mode_c_min_real_sol_lamports: std::sync::atomic::AtomicU64,
+    launch_max_real_sol_lamports: std::sync::atomic::AtomicU64,
 }
 
 impl TxBuilder {
@@ -302,6 +303,7 @@ impl TxBuilder {
         Self {
             programs,
             mode_c_min_real_sol_lamports: std::sync::atomic::AtomicU64::new(3_000_000_000),
+            launch_max_real_sol_lamports: std::sync::atomic::AtomicU64::new(30_000_000_000),
         }
     }
 
@@ -312,6 +314,16 @@ impl TxBuilder {
 
     pub fn mode_c_min_real_sol_lamports(&self) -> u64 {
         self.mode_c_min_real_sol_lamports
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_launch_max_real_sol_lamports(&self, lamports: u64) {
+        self.launch_max_real_sol_lamports
+            .store(lamports, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn launch_max_real_sol_lamports(&self) -> u64 {
+        self.launch_max_real_sol_lamports
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -439,6 +451,18 @@ impl TxBuilder {
                             ));
                         }
                     }
+                }
+            } else if matches!(trigger.kind, TriggerKind::ZeroBlockLaunch { .. }) && trigger.venue == Venue::PumpFun {
+                // Shield 2d (Track B Pre-Graduation Curve Cap): abort with 0 SOL tip if real_sol_reserves (offset 0x20) already ran past max_real_sol (default 30 SOL).
+                let max_real = self.launch_max_real_sol_lamports();
+                if max_real > 0 {
+                    ixs.push(crate::exits::assert_account_data_u64(
+                        "lighthouse_launch_real_sol_cap",
+                        trigger.pool_pda,
+                        0x20,
+                        crate::exits::OP_LESS_THAN_OR_EQUAL,
+                        max_real,
+                    ));
                 }
             }
         }

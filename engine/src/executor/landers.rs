@@ -140,6 +140,10 @@ impl LanderFanOut {
         self.builder.set_mode_c_min_real_sol_lamports(lamports);
     }
 
+    pub fn set_launch_max_real_sol_lamports(&self, lamports: u64) {
+        self.builder.set_launch_max_real_sol_lamports(lamports);
+    }
+
     pub fn http_client(&self) -> reqwest::Client {
         self.http.clone()
     }

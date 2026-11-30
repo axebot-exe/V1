@@ -53,6 +53,7 @@ pub struct ExecutorService {
     mint_loss_cooldowns: dashmap::DashMap<PubkeyBytes, u64>,
     mint_loss_cooldown_ms: AtomicU64,
     mode_c_min_real_sol_lamports: AtomicU64,
+    launch_max_real_sol_lamports: AtomicU64,
 }
 
 fn mint_cooldowns_path() -> String {
@@ -94,6 +95,7 @@ impl ExecutorService {
             mint_loss_cooldowns: Self::load_mint_cooldowns(),
             mint_loss_cooldown_ms: AtomicU64::new(900_000),
             mode_c_min_real_sol_lamports: AtomicU64::new(3_000_000_000),
+            launch_max_real_sol_lamports: AtomicU64::new(30_000_000_000),
         }
     }
 
@@ -172,6 +174,16 @@ impl ExecutorService {
 
     pub fn mode_c_min_real_sol_lamports(&self) -> u64 {
         self.mode_c_min_real_sol_lamports.load(Ordering::Relaxed)
+    }
+
+    pub fn set_launch_max_real_sol_lamports(&self, lamports: u64) {
+        self.launch_max_real_sol_lamports
+            .store(lamports, Ordering::Relaxed);
+        self.fanout.set_launch_max_real_sol_lamports(lamports);
+    }
+
+    pub fn launch_max_real_sol_lamports(&self) -> u64 {
+        self.launch_max_real_sol_lamports.load(Ordering::Relaxed)
     }
 
     pub fn record_mint_loss_cooldown(&self, mint: PubkeyBytes) {

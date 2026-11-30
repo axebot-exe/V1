@@ -378,6 +378,20 @@ impl ShadowTrader {
                     );
                     return;
                 }
+                // Shield 2d (Track B Pre-Graduation Curve Cap): never buy a launch whose real_sol already ran past max_real_sol (prevents 1s 94% Pre-graduation TP fee losses).
+                let launch_max_real = self.executor.launch_max_real_sol_lamports();
+                if matches!(trigger.kind, TriggerKind::ZeroBlockLaunch { .. })
+                    && launch_max_real > 0
+                    && real_sol_lamports > launch_max_real
+                {
+                    debug!(
+                        mint = %bs58_pk(&trigger.mint),
+                        real_sol_lamports,
+                        launch_max_real,
+                        "Shadow Shield 2d revert (launch curve real_sol exceeded max_real_sol)"
+                    );
+                    return;
+                }
                 // Shield 2b: on-chain Pump.fun bonding-curve ceiling.
                 if let Some((_, _, _, _, max_curve_lamports)) = shield2_kol {
                     if max_curve_lamports > 0 && v_sol_lamports > max_curve_lamports {
