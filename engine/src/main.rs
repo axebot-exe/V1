@@ -1236,7 +1236,7 @@ async fn main() {
             let mut ticker = tokio::time::interval(Duration::from_millis(400));
             let mut zero_ticks: std::collections::HashMap<PubkeyBytes, u8> = std::collections::HashMap::new();
             let mut last_ui: std::collections::HashMap<PubkeyBytes, Value> = std::collections::HashMap::new();
-            let mut last_sell_at: std::collections::HashMap<PubkeyBytes, u64> = std::collections::HashMap::new();
+            let mut last_sell_at: std::collections::HashMap<PubkeyBytes, (u64, bool)> = std::collections::HashMap::new();
             let mut had_open_positions = false;
             loop {
                 ticker.tick().await;
@@ -1384,15 +1384,18 @@ async fn main() {
                     let ui_tokens = raw_tok_bal as f64 / 1e6;
                     let init_toks = if pos.initial_tokens > 0.0 { pos.initial_tokens } else { ui_tokens };
                     let ui_price = if price_sol > 0.0 { price_sol } else if init_toks > 0.0 { pos.entry_price_sol / init_toks } else { 0.0 };
-                    let sell_cooling_down = last_sell_at
+                    let (sell_cooling_down, full_sell_cooling_down) = last_sell_at
                         .get(&pos.mint)
-                        .map(|&t| now_ms().saturating_sub(t) < 1_500)
-                        .unwrap_or(false);
+                        .map(|&(t, was_full)| {
+                            let active = now_ms().saturating_sub(t) < 1_500;
+                            (active, active && was_full)
+                        })
+                        .unwrap_or((false, false));
                     if raw_tok_bal > 0 && price_sol > 0.0 {
                         if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, !sell_cooling_down) {
-                            // Always allow 100% emergency exits (Hard SL / Fail-fast SL / Liquidity floor) even during 1.5s partial-sell cooldown!
-                            if !sell_cooling_down || order.sell_pct >= 100 {
-                            last_sell_at.insert(pos.mint, now_ms());
+                            // Allow 100% emergency exits to bypass a partial-sell cooldown, while still honoring 1.5s cooldown after an in-flight 100% exit.
+                            if !sell_cooling_down || (order.sell_pct >= 100 && !full_sell_cooling_down) {
+                            last_sell_at.insert(pos.mint, (now_ms(), order.sell_pct >= 100));
                             let closing_at_loss = order.sell_pct >= 100 && init_toks > 0.0 && (price_sol * init_toks) < pos.entry_price_sol;
                             if closing_at_loss
                                 || order.reason.contains("Fail-fast")

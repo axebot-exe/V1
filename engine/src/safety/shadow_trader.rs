@@ -199,6 +199,23 @@ impl ShadowTrader {
         cfg: ExecutorRuntimeConfig,
         total_variants: usize,
     ) {
+        struct ClearRecentMintGuard<'a> {
+            executor: &'a ExecutorService,
+            mint: PubkeyBytes,
+            armed: bool,
+        }
+        impl<'a> Drop for ClearRecentMintGuard<'a> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.executor.clear_recent_buy_mint(&self.mint);
+                }
+            }
+        }
+        let mut clear_guard = ClearRecentMintGuard {
+            executor: &self.executor,
+            mint: trigger.mint,
+            armed: true,
+        };
         // Re-check cap in async task in case concurrent triggers raced.
         if self.exits.list_positions().len() >= 5 || self.exits.get_position(&trigger.mint).is_some() {
             return;
@@ -495,6 +512,7 @@ impl ShadowTrader {
                 },
             );
             let high_conviction = matches!(trigger.kind, TriggerKind::KolBuy { .. });
+            clear_guard.armed = false;
             let _ = self.exits.register_position(
                 ManagedPosition {
                     mint: trigger.mint,
