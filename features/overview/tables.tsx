@@ -48,10 +48,13 @@ export function PositionsTab({ rows, unit }: { rows: Position[]; unit: 'USD' | '
   if (!rows.length) return <EmptyState icon={Layers} title="No open positions">Filled bursts open a position here, with 15 / 25 / 33 / 50 / 100% panic-sell on every row.</EmptyState>;
   return (
     <table className="w-full">
-      <thead><tr><RTh>Token</RTh><RTh right className="hidden lg:table-cell">Entry</RTh><RTh right className="hidden md:table-cell">Value</RTh><RTh right>P&amp;L</RTh><RTh className="hidden sm:table-cell">Status</RTh><RTh right className="hidden xl:table-cell">Opened</RTh><RTh right>Panic sell</RTh></tr></thead>
+      <thead><tr><RTh>Token</RTh><RTh right className="hidden lg:table-cell">Entry</RTh><RTh right className="hidden md:table-cell">Value</RTh><RTh right>P&amp;L</RTh><RTh className="hidden sm:table-cell">Status</RTh><RTh right className="hidden xl:table-cell">Landing slot</RTh><RTh right>Panic sell</RTh></tr></thead>
       <tbody>
         {rows.map((p) => {
           const rem = p.initialTokens > 0 ? p.tokens / p.initialTokens : 0, value = p.tokens * p.price, banked = p.proceedsSol ?? 0, pnl = value + banked - p.entrySol, pct = p.entrySol > 0 ? (pnl / p.entrySol) * 100 : 0;
+          const trig = state.feed.find((f) => f.mint === p.mint && (!p.kolId || f.kolId === p.kolId) && f.slot > 0);
+          const slotDelta = trig && p.openedSlot > 0 ? Math.max(0, p.openedSlot - trig.slot) : null;
+          const deltaTone = slotDelta == null ? 'text-muted' : slotDelta <= 1 ? 'text-emerald-400' : slotDelta <= 3 ? 'text-amber-300' : 'text-rose-400';
           return (
             <tr key={p.id} className="hover:bg-card">
               <RTd><TokenCell symbol={p.symbol} badge={VENUE_SHORT[p.venue]} mint={p.mint} ts={p.openedAt} image={p.image} sub={at(state, p.kolId)} /></RTd>
@@ -62,7 +65,17 @@ export function PositionsTab({ rows, unit }: { rows: Position[]; unit: 'USD' | '
                   bottom={unit === 'USD' ? `${fmtSol(pnl, 4, true)} SOL` : usd(pnl, px, true)} />
               </RTd>
               <RTd className="hidden sm:table-cell">{p.pendingSell ? <StatusChip tone="warn">Selling {p.pendingSell}%…</StatusChip> : <StatusChip>{rem > 0.999 ? 'Holding' : `${Math.round(rem * 100)}% left`}</StatusChip>}</RTd>
-              <RTd right className="hidden xl:table-cell"><NumCell top={`#${fmtSlot(p.openedSlot)}`} bottom={fmtClock(p.openedAt)} /></RTd>
+              <RTd right className="hidden xl:table-cell">
+                <NumCell
+                  top={
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>#{fmtSlot(p.openedSlot)}</span>
+                      {slotDelta != null && <span className={cx('text-[0.72rem] font-semibold', deltaTone)}>+{slotDelta}</span>}
+                    </span>
+                  }
+                  bottom={fmtClock(p.openedAt)}
+                />
+              </RTd>
               <RTd right><SellButtons p={p} /></RTd>
             </tr>
           );
