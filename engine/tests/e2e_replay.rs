@@ -261,4 +261,25 @@ fn e2x1_shared_nonce_buy_race_and_1_slot_mirror_exit() {
         assert_eq!(v.tx.instructions[2].label, "pumpfun_sell");
         assert_eq!(v.tx.instructions[3].label, "token_close_account");
     }
+
+    // 6. Verify graduated bonding curve (complete=true) skips buy without consuming a nonce
+    curves.set(
+        curve,
+        BondingCurveReserves {
+            virtual_token_reserves: 0,
+            virtual_sol_reserves: 0,
+            complete: true,
+            slot: slot + 2,
+        },
+    );
+    let graduated_variants = fanout.build_variants(
+        trigger,
+        &landers,
+        hot_wallet,
+        V1TransactionConfig::default(),
+        2500,
+        Some(&curves),
+    );
+    assert!(graduated_variants.is_empty());
+    assert_eq!(nonces.ready_count(), 3); // Still 3 nonces ready (0 wasted)
 }

@@ -252,6 +252,17 @@ impl LanderFanOut {
         slippage_bps: u64,
         curves: Option<&CurveCache>,
     ) -> Vec<VariantDispatch> {
+        // Skip already-graduated Pump.fun curves BEFORE acquiring a nonce (prevents Custom: 6005 wasted fees).
+        if curves
+            .and_then(|c| c.get(&trigger.pool_pda))
+            .is_some_and(|r| r.complete)
+        {
+            debug!(
+                slot = trigger.trigger_slot,
+                "Skipping buy: Pump.fun bonding curve already graduated (complete=true)"
+            );
+            return Vec::new();
+        }
         let Some((nonce_pubkey, nonce_hash)) = self.resolve_shared_nonce_or_blockhash() else {
             return Vec::new();
         };

@@ -150,6 +150,7 @@ fn apply_bridge_config(
     cmd: &Value,
     executor: &ExecutorService,
     detector: &SignalDetector,
+    signer: Option<Arc<HotWalletSigner>>,
     rpc_url: &str,
     default_hot_wallet: PubkeyBytes,
 ) {
@@ -160,29 +161,58 @@ fn apply_bridge_config(
         .and_then(|s| pubkey_from_bs58(s).ok())
         .unwrap_or(default_hot_wallet);
 
-    // Durable Nonce Pool (E2x1 5-account default)
-    if let Some(arr) = cfg.pointer("/wallets/nonce_accounts").and_then(|v| v.as_array()) {
-        let nonces: Vec<NonceAccount> = arr
-            .iter()
-            .filter_map(|v| v.as_str())
-            .filter_map(|s| pubkey_from_bs58(s).ok())
-            .map(|pubkey| NonceAccount {
-                pubkey,
-                nonce_hash: [0u8; 32],
-                ready: false,
-            })
-            .collect();
-        if !nonces.is_empty() {
-            let count = nonces.len();
-            let pool = executor.nonce_pool();
-            pool.replace(nonces);
-            let rpc = rpc_url.to_string();
-            tokio::spawn(async move {
-                let http = reqwest::Client::new();
-                let _ = pool.refresh_from_rpc(&http, &rpc).await;
-            });
-            info!(count, "Updated durable nonce pool from control-plane config");
-        }
+    // Durable Nonce Pool (E2x1 12-account default; deterministic auto-create when nonce_accounts is empty)
+    let configured_nonces: Vec<NonceAccount> = cfg
+        .pointer("/wallets/nonce_accounts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .filter_map(|s| pubkey_from_bs58(s).ok())
+                .map(|pubkey| NonceAccount {
+                    pubkey,
+                    nonce_hash: [0u8; 32],
+                    ready: false,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let nonce_auto_create = cfg
+        .pointer("/wallets/nonce_auto_create")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let nonce_target = cfg
+        .pointer("/wallets/nonce_target_pool_size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(12) as usize;
+    let nonce_min_lamports = cfg
+        .pointer("/wallets/nonce_min_balance_sol")
+        .and_then(|v| v.as_f64())
+        .map(|s| (s * 1_000_000_000.0).max(1_500_000.0) as u64)
+        .unwrap_or(1_500_000);
+
+    if !configured_nonces.is_empty() {
+        let count = configured_nonces.len();
+        let pool = executor.nonce_pool();
+        pool.replace(configured_nonces);
+        let rpc = rpc_url.to_string();
+        tokio::spawn(async move {
+            let http = reqwest::Client::new();
+            let _ = pool.refresh_from_rpc(&http, &rpc).await;
+        });
+        info!(count, "Updated durable nonce pool from control-plane config");
+    } else if nonce_auto_create && hot_wallet != [0u8; 32] {
+        let pool = executor.nonce_pool();
+        let rpc = rpc_url.to_string();
+        tokio::spawn(async move {
+            match pool
+                .ensure_seeded_nonces(&rpc, signer, hot_wallet, nonce_target, nonce_min_lamports)
+                .await
+            {
+                Ok(ready) => info!(ready, target = nonce_target, "Deterministic durable nonce pool ready"),
+                Err(e) => warn!(error = %e, "Deterministic durable nonce auto-provisioning failed"),
+            }
+        });
     }
 
     // Parse all 10 SWQoS landers (including E2x1 4-way stack: Astralane, Helius Sender, Jito, Direct SWQoS)
@@ -350,6 +380,7 @@ struct BridgeContext {
     detector: Arc<SignalDetector>,
     shredstream: Arc<whal_engine::ingest::ShredStreamIngestor>,
     bus: OpportunityBus,
+    signer: Option<Arc<HotWalletSigner>>,
     rpc_url: String,
     default_hot_wallet: PubkeyBytes,
     outbound_tx: broadcast::Sender<Value>,
@@ -482,6 +513,7 @@ async fn connect_bridge_once(
                                     &cmd,
                                     &ctx.executor,
                                     &ctx.detector,
+                                    ctx.signer.clone(),
                                     &ctx.rpc_url,
                                     ctx.default_hot_wallet,
                                 );
@@ -503,9 +535,16 @@ async fn connect_bridge_once(
                             "nonce" => {
                                 let pool = ctx.executor.nonce_pool();
                                 let rpc = ctx.rpc_url.clone();
+                                let signer = ctx.signer.clone();
+                                let hot = ctx.executor.hot_wallet();
+                                let target_hot = if hot != [0u8; 32] { hot } else { ctx.default_hot_wallet };
                                 tokio::spawn(async move {
-                                    let http = reqwest::Client::new();
-                                    let _ = pool.refresh_from_rpc(&http, &rpc).await;
+                                    if pool.is_empty() && target_hot != [0u8; 32] {
+                                        let _ = pool.ensure_seeded_nonces(&rpc, signer, target_hot, 12, 1_500_000).await;
+                                    } else {
+                                        let http = reqwest::Client::new();
+                                        let _ = pool.refresh_from_rpc(&http, &rpc).await;
+                                    }
                                 });
                                 (true, None)
                             }
@@ -868,9 +907,10 @@ async fn main() {
                     }
                 }
                 if pos.token_balance == 0 {
-                    // Fallback only if Geyser hasn't pushed yet: poll ephemeral token account up to 3x150ms.
+                    // Fallback only if Geyser hasn't pushed yet: poll ephemeral token account up to 6x150ms (900ms)
+                    // so 1-slot flips whose buy landed 1 slot after the trigger still catch the token balance.
                     let ata_str = bs58::encode(&ata).into_string();
-                    for _ in 0..3 {
+                    for _ in 0..6 {
                         let req = json!({
                             "jsonrpc": "2.0",
                             "id": 1,
@@ -1203,6 +1243,7 @@ async fn main() {
         detector: ingest.detector.clone(),
         shredstream: ingest.shredstream.clone(),
         bus: ingest.bus.clone(),
+        signer,
         rpc_url,
         default_hot_wallet: hot_wallet_pubkey,
         outbound_tx,
