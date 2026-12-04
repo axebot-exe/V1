@@ -181,7 +181,7 @@ export class ControlPlane extends EventEmitter {
     const winRate = wins / recent.length;
     const rollingNet = recent.reduce((acc, c) => acc + (c.proceedsSol - c.entrySol), 0);
     const lowWr = recent.length >= 20 && winRate < 0.15;
-    const heavyLoss = rollingNet < -0.50;
+    const heavyLoss = recent.length >= 10 && rollingNet < -1.00;
     if (!lowWr && !heavyLoss) return;
     const paused: Kol = { ...kol, enabled: false };
     this.db.upsertKol(paused);

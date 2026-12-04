@@ -167,7 +167,7 @@ export function ObserverView() {
                 {report.walletSol.toFixed(3)} SOL
               </div>
               <div className="mt-1 text-xs text-muted">
-                Status: {report.engineStatus} · TTL +{report.tipMath.buySlotTtlMax} · Slip {(report.tipMath.slippageBps / 100).toFixed(0)}%
+                Status: {report.engineStatus} · Native v0 (0 TTL) · Slip {(report.tipMath.slippageBps / 100).toFixed(0)}%
               </div>
             </Card>
           </div>
