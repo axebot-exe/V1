@@ -367,14 +367,15 @@ export class ControlPlane extends EventEmitter {
         closed?: Partial<ClosedPosition> & { exitSol?: number; reason?: string };
       };
       let normalizedClosed: ClosedPosition | undefined;
-      if (rawEv.closed && rawEv.closed.mint) {
+      if (rawEv.closed && typeof rawEv.closed.mint === 'string' && rawEv.closed.mint.length > 0) {
         const c = rawEv.closed;
+        const mint = c.mint!;
         const prevPos = r.positions.find((p) => p.mint === c.mint && p.id.startsWith('paper_'));
         const closedAt = typeof c.closedAt === 'number' && Number.isFinite(c.closedAt) ? c.closedAt : Date.now();
         const openedAt = typeof c.openedAt === 'number' && Number.isFinite(c.openedAt)
           ? c.openedAt
           : (prevPos?.openedAt ?? closedAt);
-        const rawId = c.id || `paper_${c.mint.slice(0, 12)}_${closedAt}`;
+        const rawId = c.id || `paper_${mint.slice(0, 12)}_${closedAt}`;
         const id = rawId.startsWith('cl_paper_')
           ? rawId
           : rawId.startsWith('paper_')
@@ -382,8 +383,8 @@ export class ControlPlane extends EventEmitter {
             : `cl_paper_${rawId}`;
         normalizedClosed = {
           id,
-          mint: c.mint,
-          symbol: c.symbol || prevPos?.symbol || c.mint.slice(0, 5),
+          mint,
+          symbol: c.symbol || prevPos?.symbol || mint.slice(0, 5),
           venue: (c.venue || prevPos?.venue || 'Pump.fun') as ClosedPosition['venue'],
           kolId: c.kolId ?? prevPos?.kolId ?? null,
           openedAt,
