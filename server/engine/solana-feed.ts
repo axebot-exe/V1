@@ -1383,11 +1383,12 @@ export class SolanaLiveFeed {
             if (held && !this.rustDrivesPaper && held.pos.kolId === kolForExit.id) {
               this.closePaperPosition(mint, `Mirrored KOL sell (${kolForExit.label})`);
             }
-            if (this.cp.engineStatus === 'RUNNING') {
-              const liveHeld = this.cp.snapshot().positions.find(
-                (p) => !p.id.startsWith('paper_') && p.mint === mint && p.kolId === kolForExit.id,
+            if (this.cp.engineStatus === 'RUNNING' || this.rustDrivesPaper) {
+              const wantPaper = this.rustDrivesPaper;
+              const heldPos = this.cp.snapshot().positions.find(
+                (p) => (wantPaper ? p.id.startsWith('paper_') : !p.id.startsWith('paper_')) && p.mint === mint && p.kolId === kolForExit.id,
               );
-              if (liveHeld) {
+              if (heldPos) {
                 this.cp.dispatchLiveMirrorSell(mint, kolForExit.label);
               }
             }
@@ -1504,7 +1505,29 @@ export class SolanaLiveFeed {
     };
     this.cp.ingestExternalEvent({ type: 'kol_shred_detected', ts, slot, kolId: kol.id, mint: ev.mint, symbol, venue: ev.venue });
     this.cp.ingestExternalEvent({ type: 'burst_dispatched', ts, burst: ev }, msg.signature ?? null);
-    if (this.cp.engineStatus === 'SHADOW' && this.paper.size < 5 && !this.paper.has(msg.mint)) {
+    if (this.cp.engineStatus === 'SHADOW' && this.rustDrivesPaper) {
+      if (ev.venue === 'Pump.fun') {
+        const mintBuf = b58Decode(msg.mint);
+        const curveKey = msg.bondingCurveKey || (mintBuf.length === 32 ? derivePda([Buffer.from('bonding-curve'), mintBuf], PUMPFUN_PROGRAM) : null) || msg.mint;
+        const cfg = this.cp.configState().config;
+        const copyRatio = cfg.strategy.copy_ratio ?? 0.7;
+        const rawSol = msg.solAmount && msg.solAmount > 0 ? msg.solAmount * copyRatio : kol.buySizeSol;
+        const shadowBuySol = Math.max(cfg.strategy.min_buy_sol, Math.min(cfg.strategy.max_buy_sol, +rawSol.toFixed(4)));
+        this.cp.dispatchLiveTrigger({
+          kind: 'kol_buy',
+          venue: ev.venue,
+          mint: msg.mint,
+          poolPda: curveKey,
+          slot,
+          buySizeSol: shadowBuySol,
+          maxCurveReserveSol: kol.maxCurveReserveSol,
+          kolId: kol.id,
+          kolWallet: kol.pubkey,
+          symbol,
+          dexAccounts: msg.dexAccounts ?? [],
+        });
+      }
+    } else if (this.cp.engineStatus === 'SHADOW' && this.paper.size < 5 && !this.paper.has(msg.mint)) {
       this.openPaperPosition(ev, kol.buySizeSol, msg.vSolInBondingCurve, msg.vTokensInBondingCurve, ws, msg.bondingCurveKey, msg.entryPriceSol);
     } else if (this.cp.engineStatus === 'RUNNING') {
       // Direct-native Rust executor supports Pump.fun bonding-curve + PumpSwap AMM (with atomic WSOL wrap/unwrap).

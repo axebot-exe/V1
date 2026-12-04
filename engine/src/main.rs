@@ -621,8 +621,8 @@ async fn connect_bridge_once(
                                     .read()
                                     .map(|s| s.clone())
                                     .unwrap_or_default();
-                                if cur_status != "RUNNING" {
-                                    (false, Some("Engine is not RUNNING".into()))
+                                if cur_status != "RUNNING" && cur_status != "SHADOW" {
+                                    (false, Some("Engine is not RUNNING or SHADOW".into()))
                                 } else if let Some(t) = cmd.get("trigger") {
                                     let mint_s = t.get("mint").and_then(|v| v.as_str()).unwrap_or("");
                                     let pool_s = t.get("poolPda").and_then(|v| v.as_str()).unwrap_or(mint_s);

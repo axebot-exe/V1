@@ -206,22 +206,23 @@ export class ControlPlane extends EventEmitter {
 
   /** Forwards a live mainnet KOL or launch trigger over the bridge to the Rust engine when RUNNING. */
   dispatchLiveTrigger(trigger: BridgeTriggerPayload) {
-    if (this.engineStatus !== 'RUNNING' || this.engineSource !== 'bridge') return;
+    if ((this.engineStatus !== 'RUNNING' && this.engineStatus !== 'SHADOW') || this.engineSource !== 'bridge') return;
     // LocalShred on the Rust engine already detects Pump.fun launches 200-500ms faster;
     // dropping redundant PumpPortal bridge launch dispatches prevents +4..+7 slot Custom(6001) reverts.
     if (trigger.kind === 'launch' && this.lastEngineSlotAt > 0 && Date.now() - this.lastEngineSlotAt < 10_000) {
       return;
     }
     void this.engine.command({ type: 'trigger.dispatch', trigger }).catch((e) => {
-      console.warn(`[control] trigger.dispatch rejected for $${trigger.symbol ?? trigger.mint.slice(0, 6)}: ${(e as Error).message}`);
+      console.warn(`[control] trigger.dispatch rejected for ${trigger.symbol ?? trigger.mint.slice(0, 6)}: ${(e as Error).message}`);
     });
   }
 
-  /** Forwards a live 100% forced mirror-exit sell over the bridge when a watched KOL dumps a held token. */
+  /** Forwards a 100% mirror-exit sell over the bridge when a watched KOL dumps a held token (live or SHADOW). */
   dispatchLiveMirrorSell(mint: string, kolLabel: string) {
-    if (this.engineStatus !== 'RUNNING' || this.engineSource !== 'bridge') return;
-    console.log(`[control] Mirroring KOL sell (${kolLabel}) -> forcing 100% live exit for ${mint.slice(0, 8)}...`);
-    void this.engine.command({ type: 'sell', mint, pct: 100 }).catch((e) => {
+    if ((this.engineStatus !== 'RUNNING' && this.engineStatus !== 'SHADOW') || this.engineSource !== 'bridge') return;
+    const isPaper = this.engineStatus === 'SHADOW';
+    console.log(`[control] Mirroring KOL sell (${kolLabel}) -> forcing 100% ${isPaper ? 'shadow' : 'live'} exit for ${mint.slice(0, 8)}...`);
+    void this.engine.command({ type: 'sell', mint, pct: 100, paper: isPaper }).catch((e) => {
       console.warn(`[control] mirror sell failed for ${mint.slice(0, 8)}: ${(e as Error).message}`);
     });
   }
