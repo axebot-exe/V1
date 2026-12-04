@@ -211,9 +211,10 @@ fn e2x1_shared_nonce_buy_race_and_1_slot_mirror_exit() {
         }],
     };
     shred.handle_decoded_tx(&sell_tx);
-    assert_eq!(exit_rx.try_recv().ok(), Some(mint));
+    assert_eq!(exit_rx.try_recv().ok(), Some((shared_ephem_ata, slot + 1)));
 
-    // 4. Verify native Pump.fun sell + closeAccount shares 1 durable nonce across all racing landers
+    // 4. Verify native Pump.fun sell + closeAccount uses tipped-only landers (skips Direct TPU)
+    //    and shares 1 durable nonce across the 3 tipped landers.
     let sell_ixs = build_native_sell_instructions(&SellTxParams {
         hot_wallet,
         bot_token_account: shared_ephem_ata,
@@ -223,6 +224,7 @@ fn e2x1_shared_nonce_buy_race_and_1_slot_mirror_exit() {
         min_sol_output: 0,
         current_slot: slot + 1,
         close_on_full_exit: true,
+        emergency_non_nonce_blast: false,
         cpi_accounts: vec![],
     });
     let sell_variants = fanout.build_sell_variants(
@@ -231,13 +233,32 @@ fn e2x1_shared_nonce_buy_race_and_1_slot_mirror_exit() {
         hot_wallet,
         shared_ephem_ata,
         V1TransactionConfig::default(),
+        false,
     );
-    assert_eq!(sell_variants.len(), 4);
+    assert_eq!(sell_variants.len(), 3); // Asymmetric sells: tipped landers only (Astralane, Helius, Jito)
     assert_eq!(nonces.ready_count(), 3); // Exactly 1 more nonce consumed for the entire sell race
     for v in &sell_variants {
+        assert_ne!(v.lander_id, LanderId::Tpu);
         assert_eq!(v.tx.recent_blockhash, sell_variants[0].tx.recent_blockhash);
         assert_eq!(v.tx.instructions[0].label, "advance_nonce");
         assert_eq!(v.tx.instructions[3].label, "pumpfun_sell");
         assert_eq!(v.tx.instructions[4].label, "token_close_account");
+    }
+
+    // 5. Verify 1-slot emergency non-nonce blast omits advanceNonce and consumes 0 nonces
+    let emergency_variants = fanout.build_sell_variants(
+        &sell_ixs,
+        &landers,
+        hot_wallet,
+        shared_ephem_ata,
+        V1TransactionConfig::default(),
+        true,
+    );
+    assert_eq!(emergency_variants.len(), 3);
+    assert_eq!(nonces.ready_count(), 3); // Zero nonces consumed
+    for v in &emergency_variants {
+        assert_ne!(v.tx.instructions[0].label, "advance_nonce");
+        assert_eq!(v.tx.instructions[2].label, "pumpfun_sell");
+        assert_eq!(v.tx.instructions[3].label, "token_close_account");
     }
 }

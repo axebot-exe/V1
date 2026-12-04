@@ -160,6 +160,7 @@ impl ExecutorService {
             cfg.hot_wallet,
             params.bot_token_account,
             cfg.v1_config,
+            params.emergency_non_nonce_blast,
         );
         let summary = self.fanout.fan_out(params.current_slot, variants, shadow).await;
         let ts = SystemTime::now()
@@ -232,40 +233,9 @@ impl ExecutorService {
             };
         }
 
-        // E2x1 allows re-entry on the same token (e.g. 4x cycles on 9DH6VuBm87op);
-        // only block if we currently hold an active open position on this exact mint.
+        // E2x1 supports multi-position pyramiding on the same mint (each buy gets its own isolated
+        // ephemeral Token-2022 account via random 6-byte hex seed and closes independently).
         let shadow = self.shadow_mode.load(Ordering::Relaxed);
-        if shadow {
-            let already_open = self
-                .shadow_trader
-                .read()
-                .ok()
-                .and_then(|g| g.as_ref().cloned())
-                .map(|st| st.exits().get_position(&trigger.mint).is_some())
-                .unwrap_or(false);
-            if already_open {
-                return BurstDispatchSummary {
-                    slot: trigger.trigger_slot,
-                    total_sent: 0,
-                    accepted: 0,
-                    winner: None,
-                    winning_signature: None,
-                    results: Vec::new(),
-                };
-            }
-        } else if let Some(exits) = &self.exit_engine {
-            if exits.get_position(&trigger.mint).is_some() {
-                return BurstDispatchSummary {
-                    slot: trigger.trigger_slot,
-                    total_sent: 0,
-                    accepted: 0,
-                    winner: None,
-                    winning_signature: None,
-                    results: Vec::new(),
-                };
-            }
-        }
-
         let cfg = self.cfg.read().expect("executor config lock").clone();
         let variants = self.fanout.build_variants(
             &trigger,
@@ -339,7 +309,7 @@ impl ExecutorService {
 
         if summary.winner.is_none() && !shadow {
             if let Some(exits) = &self.exit_engine {
-                exits.remove_position(&trigger.mint);
+                exits.remove_by_ata(&ephemeral_ata);
             }
         }
 

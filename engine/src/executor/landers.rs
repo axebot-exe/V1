@@ -145,8 +145,13 @@ impl LanderFanOut {
         self.http.clone()
     }
 
-    /// Generates distinct-signature native Pump.fun sell variants across all enabled landers
-    /// sharing ONE durable nonce (eliminates `Custom: 3012` duplicate-sell reverts).
+    /// Generates distinct-signature native Pump.fun sell variants across tipped providers ONLY
+    /// (Astralane / Helius Sender / Jito at 1M uL/CU + 0.001–0.0011 SOL tip; Direct SWQoS omitted
+    /// per `E2x1` asymmetric sell execution where 15/15 sells land via tipped paths).
+    ///
+    /// - Normal exit (`emergency_non_nonce == false`): shares ONE durable nonce across all tipped copies.
+    /// - Emergency 1-slot flip (`emergency_non_nonce == true`): omits `advanceNonce` and blasts
+    ///   recent-blockhash tipped copies simultaneously so it never stalls on nonce contention.
     #[allow(clippy::too_many_arguments)]
     pub fn build_sell_variants(
         &self,
@@ -155,10 +160,25 @@ impl LanderFanOut {
         hot_wallet: PubkeyBytes,
         bot_token_account: PubkeyBytes,
         base_v1_cfg: V1TransactionConfig,
+        emergency_non_nonce: bool,
     ) -> Vec<VariantDispatch> {
-        let Some((nonce_pubkey, nonce_hash)) = self.resolve_shared_nonce_or_blockhash() else {
-            return Vec::new();
+        let (nonce_pubkey, nonce_hash) = if emergency_non_nonce {
+            let bh = self.recent_blockhash.read().map(|g| *g).unwrap_or([0u8; 32]);
+            if bh != [0u8; 32] {
+                ([0u8; 32], bh)
+            } else {
+                let Some(pair) = self.resolve_shared_nonce_or_blockhash() else {
+                    return Vec::new();
+                };
+                pair
+            }
+        } else {
+            let Some(pair) = self.resolve_shared_nonce_or_blockhash() else {
+                return Vec::new();
+            };
+            pair
         };
+
         let cu_limit = if base_v1_cfg.compute_unit_limit > 0 {
             base_v1_cfg.compute_unit_limit
         } else {
@@ -173,7 +193,8 @@ impl LanderFanOut {
         let tip_base = self.tip_cursor.fetch_add(1, Ordering::Relaxed);
         let mut variants = Vec::new();
         for (lander_idx, lander) in landers.iter().enumerate() {
-            if !lander.enabled || lander.fanout == 0 {
+            // Asymmetric E2x1 sell path: tipped providers ONLY (skip Direct SWQoS / TPU on sells).
+            if !lander.enabled || lander.fanout == 0 || lander.id == LanderId::Tpu {
                 continue;
             }
             let sell_fanout = if lander.id == LanderId::Jito {
@@ -187,18 +208,10 @@ impl LanderFanOut {
                 } else {
                     lander.tip_accounts[(tip_base + idx) % lander.tip_accounts.len()]
                 };
-                let tip_lamports = if lander.id == LanderId::Tpu {
-                    0
-                } else {
-                    lander.min_tip_lamports.max(100_000)
-                };
-                // Direct TPU pays 0 tip and uses elevated priority fee (12M uL/CU); tipped paths use ~1M uL/CU.
-                let micro_lamports_per_cu = if lander.id == LanderId::Tpu {
-                    base_micro_lamports.max(12_000_000)
-                } else {
-                    base_micro_lamports.max(1_000_000)
-                }
-                .saturating_add(((lander_idx * 16 + idx) as u64) * 10);
+                let tip_lamports = lander.min_tip_lamports.max(100_000);
+                let micro_lamports_per_cu = base_micro_lamports
+                    .max(1_000_000)
+                    .saturating_add(((lander_idx * 16 + idx) as u64) * 10);
 
                 let tx = self.builder.build_sell_tx(
                     sell_ixs.to_vec(),

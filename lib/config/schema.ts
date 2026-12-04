@@ -209,7 +209,7 @@ export const DEFAULT_CONFIG: BotConfig = {
     wsol_vault_ata: '',
     nonce_accounts: [],
     nonce_auto_create: true,
-    nonce_target_pool_size: 5,
+    nonce_target_pool_size: 12,
     nonce_health_check_secs: 30,
     nonce_min_balance_sol: 0.0015,
     max_hot_wallet_sol: 50,
@@ -217,7 +217,7 @@ export const DEFAULT_CONFIG: BotConfig = {
   strategy: {
     modes: { kol_backrun: true },
     copy_ratio: 0.7,
-    default_buy_sol: 0.5, min_buy_sol: 0.2, max_buy_sol: 1.01,
+    default_buy_sol: 0.5, min_buy_sol: 0.2, max_buy_sol: 1.13,
     max_curve_reserve_sol: 85, slippage_bps: 2500, default_kol_margin_sol: 0.02,
     buy_slot_ttl: { min: 0, max: 1 },
     generic_quote_mints: [],
@@ -233,6 +233,7 @@ export const DEFAULT_CONFIG: BotConfig = {
         '2q5pghRs6arqVjRvT5gfgWfWcHWmw1ZuCzphgd5KfWGJ',
         '2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD',
         '9bnz4RShgq1hAnLnZbP8kbgBg1kEmcJBYQq3gQbmnSta',
+        '3KCKozbAaF75qEU33jtzozcJ29yJuaLJTy2jFdzUY8bT',
       ]),
       jito: provider(true, 'https://mainnet.block-engine.jito.wtf/api/v1/transactions', [0.001, 0.001], 1, [
         'ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt',

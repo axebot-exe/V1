@@ -584,113 +584,120 @@ async fn connect_bridge_once(
                                             (false, Some("No open shadow position for mint".into()))
                                         }
                                     }
-                                    Ok(mint_pk) => match ctx.exit_engine.get_position(&mint_pk) {
-                                        Some(pos) => {
-                                            let token_prog = if pos.is_token_2022 {
-                                                TOKEN_2022_PROGRAM_ID
-                                            } else {
-                                                SPL_TOKEN_PROGRAM_ID
-                                            };
+                                    Ok(mint_pk) => {
+                                        let positions = ctx.exit_engine.get_positions_by_mint(&mint_pk);
+                                        if positions.is_empty() {
+                                            (false, Some(format!("No open position for mint {mint_str}")))
+                                        } else {
                                             let hot_wallet = ctx.executor.hot_wallet();
-                                            let exec = ctx.executor.clone();
-                                            let exits = ctx.exit_engine.clone();
-                                            let shred = ctx.shredstream.clone();
-                                            let rpc_url = ctx.rpc_url.clone();
-                                            let ata_b58 = bs58::encode(&pos.bot_token_account).into_string();
-                                            let mint_log = mint_str.to_string();
-                                            tokio::spawn(async move {
-                                                let http = reqwest::Client::builder()
-                                                    .timeout(Duration::from_secs(3))
-                                                    .build()
-                                                    .unwrap_or_default();
-                                                let fetch_bal = || {
-                                                    let http = http.clone();
-                                                    let rpc_url = rpc_url.clone();
-                                                    let ata_b58 = ata_b58.clone();
-                                                    async move {
-                                                        let body = json!({
-                                                            "jsonrpc": "2.0",
-                                                            "id": 1,
-                                                            "method": "getAccountInfo",
-                                                            "params": [ata_b58, { "encoding": "base64", "commitment": "processed" }]
-                                                        });
-                                                        let resp = http.post(&rpc_url).json(&body).send().await.ok()?;
-                                                        let val = resp.json::<Value>().await.ok()?;
-                                                        let acc = val.pointer("/result/value")?;
-                                                        if acc.is_null() {
-                                                            return Some(0);
-                                                        }
-                                                        let s = acc.pointer("/data/0")?.as_str()?;
-                                                        let buf = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
-                                                        if buf.len() >= 72 {
-                                                            Some(u64::from_le_bytes(buf[64..72].try_into().unwrap_or([0; 8])))
-                                                        } else {
-                                                            Some(0)
-                                                        }
-                                                    }
+                                            for pos in positions {
+                                                let token_prog = if pos.is_token_2022 {
+                                                    TOKEN_2022_PROGRAM_ID
+                                                } else {
+                                                    SPL_TOKEN_PROGRAM_ID
                                                 };
-
-                                                let max_attempts: usize = if pct >= 100 { 4 } else { 1 };
-                                                for attempt in 0..max_attempts {
-                                                    let raw_tok_bal = match fetch_bal().await {
-                                                        Some(b) => b,
-                                                        None => {
-                                                            if pos.token_balance > 0 {
-                                                                pos.token_balance
+                                                let exec = ctx.executor.clone();
+                                                let exits = ctx.exit_engine.clone();
+                                                let shred = ctx.shredstream.clone();
+                                                let rpc_url = ctx.rpc_url.clone();
+                                                let ata = pos.bot_token_account;
+                                                let ata_b58 = bs58::encode(&ata).into_string();
+                                                let mint_log = mint_str.to_string();
+                                                tokio::spawn(async move {
+                                                    let http = reqwest::Client::builder()
+                                                        .timeout(Duration::from_secs(3))
+                                                        .build()
+                                                        .unwrap_or_default();
+                                                    let fetch_bal = || {
+                                                        let http = http.clone();
+                                                        let rpc_url = rpc_url.clone();
+                                                        let ata_b58 = ata_b58.clone();
+                                                        async move {
+                                                            let body = json!({
+                                                                "jsonrpc": "2.0",
+                                                                "id": 1,
+                                                                "method": "getAccountInfo",
+                                                                "params": [ata_b58, { "encoding": "base64", "commitment": "processed" }]
+                                                            });
+                                                            let resp = http.post(&rpc_url).json(&body).send().await.ok()?;
+                                                            let val = resp.json::<Value>().await.ok()?;
+                                                            let acc = val.pointer("/result/value")?;
+                                                            if acc.is_null() {
+                                                                return Some(0);
+                                                            }
+                                                            let s = acc.pointer("/data/0")?.as_str()?;
+                                                            let buf = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+                                                            if buf.len() >= 72 {
+                                                                Some(u64::from_le_bytes(buf[64..72].try_into().unwrap_or([0; 8])))
                                                             } else {
-                                                                tokio::time::sleep(Duration::from_millis(600)).await;
-                                                                continue;
+                                                                Some(0)
                                                             }
                                                         }
                                                     };
-                                                    if raw_tok_bal == 0 {
-                                                        if pct >= 100 {
-                                                            exits.remove_position(&mint_pk);
+
+                                                    let max_attempts: usize = if pct >= 100 { 4 } else { 1 };
+                                                    for attempt in 0..max_attempts {
+                                                        let raw_tok_bal = match fetch_bal().await {
+                                                            Some(b) => b,
+                                                            None => {
+                                                                if pos.token_balance > 0 {
+                                                                    pos.token_balance
+                                                                } else {
+                                                                    tokio::time::sleep(Duration::from_millis(600)).await;
+                                                                    continue;
+                                                                }
+                                                            }
+                                                        };
+                                                        if raw_tok_bal == 0 {
+                                                            if pct >= 100 {
+                                                                exits.remove_by_ata(&ata);
+                                                            }
+                                                            return;
                                                         }
-                                                        return;
+                                                        let live_dex_accs = exits
+                                                            .get_by_ata(&ata)
+                                                            .map(|p| p.dex_accounts)
+                                                            .unwrap_or_else(|| pos.dex_accounts.clone());
+                                                        let cpi_accounts = build_pumpfun_accounts(
+                                                            &live_dex_accs,
+                                                            hot_wallet,
+                                                            ata,
+                                                            token_prog,
+                                                        );
+                                                        let live_slot = shred.latest_slot();
+                                                        info!(
+                                                            mint = %mint_log,
+                                                            ata = %ata_b58,
+                                                            pct,
+                                                            raw_tok_bal,
+                                                            attempt = attempt + 1,
+                                                            "Executing native Pump.fun manual sell (min_sol_output=0)"
+                                                        );
+                                                        let params = SellTxParams {
+                                                            hot_wallet,
+                                                            bot_token_account: ata,
+                                                            is_token_2022: pos.is_token_2022,
+                                                            pre_balance: raw_tok_bal,
+                                                            sell_pct: pct,
+                                                            min_sol_output: 0,
+                                                            current_slot: if live_slot > 0 { live_slot } else { pos.opened_slot },
+                                                            close_on_full_exit: close_on_full,
+                                                            emergency_non_nonce_blast: false,
+                                                            cpi_accounts,
+                                                        };
+                                                        let _ = exec.execute_sell(params).await;
+                                                        if pct >= 100 {
+                                                            tokio::time::sleep(Duration::from_millis(1_500)).await;
+                                                        }
                                                     }
-                                                    let live_dex_accs = exits
-                                                        .get_position(&mint_pk)
-                                                        .map(|p| p.dex_accounts)
-                                                        .unwrap_or_else(|| pos.dex_accounts.clone());
-                                                    let cpi_accounts = build_pumpfun_accounts(
-                                                        &live_dex_accs,
-                                                        hot_wallet,
-                                                        pos.bot_token_account,
-                                                        token_prog,
-                                                    );
-                                                    let live_slot = shred.latest_slot();
-                                                    info!(
-                                                        mint = %mint_log,
-                                                        pct,
-                                                        raw_tok_bal,
-                                                        attempt = attempt + 1,
-                                                        "Executing native Pump.fun manual sell (min_sol_output=0)"
-                                                    );
-                                                    let params = SellTxParams {
-                                                        hot_wallet,
-                                                        bot_token_account: pos.bot_token_account,
-                                                        is_token_2022: pos.is_token_2022,
-                                                        pre_balance: raw_tok_bal,
-                                                        sell_pct: pct,
-                                                        min_sol_output: 0,
-                                                        current_slot: if live_slot > 0 { live_slot } else { pos.opened_slot },
-                                                        close_on_full_exit: close_on_full,
-                                                        cpi_accounts,
-                                                    };
-                                                    let _ = exec.execute_sell(params).await;
-                                                    if pct >= 100 {
-                                                        tokio::time::sleep(Duration::from_millis(1_500)).await;
+                                                    if pct >= 100 && fetch_bal().await == Some(0) {
+                                                        exits.remove_by_ata(&ata);
                                                     }
-                                                }
-                                                if pct >= 100 && fetch_bal().await == Some(0) {
-                                                    exits.remove_position(&mint_pk);
-                                                }
-                                            });
+                                                });
+                                            }
                                             (true, None)
                                         }
-                                        None => (false, Some(format!("No open position for mint {mint_str}"))),
-                                    },
+                                    }
                                     Err(e) => (false, Some(format!("Invalid mint pubkey: {e}"))),
                                 }
                             }
@@ -810,14 +817,14 @@ async fn main() {
     executor.set_shadow_trader(shadow_trader.clone());
     tokio::spawn(shadow_trader.clone().run_monitor_loop());
     {
-        let (shadow_exit_tx, mut shadow_exit_rx) = tokio::sync::mpsc::channel::<PubkeyBytes>(32);
+        let (shadow_exit_tx, mut shadow_exit_rx) = tokio::sync::mpsc::channel::<(PubkeyBytes, u64)>(32);
         ingest
             .shredstream
             .set_shadow_mirror_exit_watcher(shadow_exits, shadow_exit_tx);
         let st_exit = shadow_trader.clone();
         tokio::spawn(async move {
-            while let Some(mint) = shadow_exit_rx.recv().await {
-                st_exit.on_mirror_exit(mint);
+            while let Some((ata, _sell_slot)) = shadow_exit_rx.recv().await {
+                st_exit.on_mirror_exit(ata);
             }
         });
     }
@@ -829,7 +836,7 @@ async fn main() {
 
     // 0-Slot / 1-Slot Mirrored Watchlist Exit consumer (fires instant 100% Pump.fun sell + closeAccount)
     {
-        let (mirror_exit_tx, mut mirror_exit_rx) = tokio::sync::mpsc::channel::<PubkeyBytes>(32);
+        let (mirror_exit_tx, mut mirror_exit_rx) = tokio::sync::mpsc::channel::<(PubkeyBytes, u64)>(32);
         ingest
             .shredstream
             .set_mirror_exit_watcher(exit_engine.clone(), mirror_exit_tx);
@@ -845,24 +852,24 @@ async fn main() {
                 .build()
                 .unwrap_or_default();
             let mut recent: std::collections::HashMap<PubkeyBytes, u64> = std::collections::HashMap::new();
-            while let Some(mint) = mirror_exit_rx.recv().await {
+            while let Some((ata, sell_slot)) = mirror_exit_rx.recv().await {
                 let now = now_ms();
-                if let Some(&prev) = recent.get(&mint) {
+                if let Some(&prev) = recent.get(&ata) {
                     if now.saturating_sub(prev) < 2_000 {
                         continue;
                     }
                 }
-                let Some(mut pos) = dump_exits.get_position(&mint) else { continue; };
+                let Some(mut pos) = dump_exits.get_by_ata(&ata) else { continue; };
                 // 0-RPC fast path: check Yellowstone Geyser PROCESSED balance cache first (<10ms)
                 if pos.token_balance == 0 {
-                    if let Some(bal) = dump_balances.get(&pos.bot_token_account).filter(|&b| b > 0) {
+                    if let Some(bal) = dump_balances.get(&ata).filter(|&b| b > 0) {
                         pos.token_balance = bal;
-                        dump_exits.set_token_balance(&mint, bal);
+                        dump_exits.set_token_balance_by_ata(&ata, bal);
                     }
                 }
                 if pos.token_balance == 0 {
                     // Fallback only if Geyser hasn't pushed yet: poll ephemeral token account up to 3x150ms.
-                    let ata_str = bs58::encode(&pos.bot_token_account).into_string();
+                    let ata_str = bs58::encode(&ata).into_string();
                     for _ in 0..3 {
                         let req = json!({
                             "jsonrpc": "2.0",
@@ -878,7 +885,7 @@ async fn main() {
                                             let bal = u64::from_le_bytes(buf[64..72].try_into().unwrap_or([0; 8]));
                                             if bal > 0 {
                                                 pos.token_balance = bal;
-                                                dump_exits.set_token_balance(&mint, bal);
+                                                dump_exits.set_token_balance_by_ata(&ata, bal);
                                                 break;
                                             }
                                         }
@@ -892,37 +899,41 @@ async fn main() {
                 if pos.token_balance == 0 {
                     continue;
                 }
-                recent.insert(mint, now);
+                recent.insert(ata, now);
                 let token_prog = if pos.is_token_2022 {
                     TOKEN_2022_PROGRAM_ID
                 } else {
                     SPL_TOKEN_PROGRAM_ID
                 };
                 let live_dex_accs = dump_exits
-                    .get_position(&mint)
+                    .get_by_ata(&ata)
                     .map(|p| p.dex_accounts)
                     .unwrap_or_else(|| pos.dex_accounts.clone());
                 let cpi_accounts = build_pumpfun_accounts(
                     &live_dex_accs,
                     dump_hot,
-                    pos.bot_token_account,
+                    ata,
                     token_prog,
                 );
+                let emergency_non_nonce_blast = sell_slot <= pos.opened_slot.saturating_add(2);
                 info!(
-                    mint = %bs58::encode(&mint).into_string(),
+                    mint = %bs58::encode(&pos.mint).into_string(),
+                    ata = %bs58::encode(&ata).into_string(),
                     raw_tok_bal = pos.token_balance,
+                    emergency_non_nonce_blast,
                     "0-slot / 1-slot WATCHLIST SELL detected -> firing 100% native Pump.fun exit + closeAccount"
                 );
                 let exec_clone = dump_exec.clone();
                 let params = SellTxParams {
                     hot_wallet: dump_hot,
-                    bot_token_account: pos.bot_token_account,
+                    bot_token_account: ata,
                     is_token_2022: pos.is_token_2022,
                     pre_balance: pos.token_balance,
                     sell_pct: 100,
                     min_sol_output: 0,
-                    current_slot: dump_shred.latest_slot(),
+                    current_slot: dump_shred.latest_slot().max(sell_slot),
                     close_on_full_exit: true,
+                    emergency_non_nonce_blast,
                     cpi_accounts,
                 };
                 tokio::spawn(async move {
@@ -991,6 +1002,7 @@ async fn main() {
                 }
                 let mut live_ui_positions: Vec<Value> = Vec::with_capacity(open.len());
                 for (i, pos) in open.iter().enumerate() {
+                    let ata = pos.bot_token_account;
                     let curve_b64 = vals
                         .get(i * 2)
                         .and_then(|v| v.pointer("/data/0"))
@@ -1011,9 +1023,9 @@ async fn main() {
                                     mint = %bs58::encode(&pos.mint).into_string(),
                                     "Pump.fun curve graduated (complete=1) -> releasing monitor slot"
                                 );
-                                zero_ticks.remove(&pos.mint);
-                                last_ui.remove(&pos.mint);
-                                exit_mgr.remove_position(&pos.mint);
+                                zero_ticks.remove(&ata);
+                                last_ui.remove(&ata);
+                                exit_mgr.remove_by_ata(&ata);
                                 continue;
                             }
                             let v_tokens = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8])) as f64 / 1e6;
@@ -1032,24 +1044,24 @@ async fn main() {
                     };
                     if raw_tok_bal == 0 {
                         if pos.initial_tokens > 0.0 {
-                            let cnt = zero_ticks.entry(pos.mint).or_insert(0);
+                            let cnt = zero_ticks.entry(ata).or_insert(0);
                             *cnt = cnt.saturating_add(1);
                             if *cnt < 3 {
-                                if let Some(prev_val) = last_ui.get(&pos.mint) {
+                                if let Some(prev_val) = last_ui.get(&ata) {
                                     live_ui_positions.push(prev_val.clone());
                                 }
                                 continue;
                             }
-                            zero_ticks.remove(&pos.mint);
-                            last_ui.remove(&pos.mint);
-                            exit_mgr.remove_position(&pos.mint);
+                            zero_ticks.remove(&ata);
+                            last_ui.remove(&ata);
+                            exit_mgr.remove_by_ata(&ata);
                         } else if now_secs.saturating_sub(pos.opened_at_secs) >= 6 {
-                            exit_mgr.remove_position(&pos.mint);
+                            exit_mgr.remove_by_ata(&ata);
                         }
                         continue;
                     }
-                    zero_ticks.remove(&pos.mint);
-                    exit_mgr.set_token_balance(&pos.mint, raw_tok_bal);
+                    zero_ticks.remove(&ata);
+                    exit_mgr.set_token_balance_by_ata(&ata, raw_tok_bal);
                     let ui_tokens = raw_tok_bal as f64 / 1e6;
                     let init_toks = if pos.initial_tokens > 0.0 { pos.initial_tokens } else { ui_tokens };
                     let ui_price = if price_sol > 0.0 {
@@ -1060,8 +1072,9 @@ async fn main() {
                         0.0
                     };
                     let m = bs58::encode(&pos.mint).into_string();
+                    let ata_s = bs58::encode(&ata).into_string();
                     let ui_val = json!({
-                        "id": format!("live_{}", &m[..m.len().min(12)]),
+                        "id": format!("live_{}", &ata_s[..ata_s.len().min(12)]),
                         "mint": m,
                         "symbol": &m[..m.len().min(5)],
                         "venue": pos.venue,
@@ -1076,7 +1089,7 @@ async fn main() {
                         "realizedSol": 0.0,
                         "pendingSell": Value::Null
                     });
-                    last_ui.insert(pos.mint, ui_val.clone());
+                    last_ui.insert(ata, ui_val.clone());
                     live_ui_positions.push(ui_val);
                 }
                 let _ = exit_out.send(json!({

@@ -5,7 +5,7 @@
 //! signing, ZERO transaction transmission, and ZERO shared state with the live `RUNNING` engine.
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,6 +32,7 @@ pub struct ShadowTrader {
     exits: Arc<ExitEngine>,
     meta: DashMap<PubkeyBytes, ShadowPosMeta>,
     active: AtomicBool,
+    next_id: AtomicU64,
     open_lock: Mutex<()>,
     rpc_url: String,
     http: reqwest::Client,
@@ -89,6 +90,7 @@ impl ShadowTrader {
             exits,
             meta: DashMap::new(),
             active: AtomicBool::new(false),
+            next_id: AtomicU64::new(1),
             open_lock: Mutex::new(()),
             rpc_url,
             http,
@@ -105,8 +107,8 @@ impl ShadowTrader {
         let prev = self.active.swap(active, Ordering::Relaxed);
         if prev && !active {
             for p in self.exits.list_positions() {
-                self.exits.remove_position(&p.mint);
-                self.meta.remove(&p.mint);
+                self.exits.remove_by_ata(&p.bot_token_account);
+                self.meta.remove(&p.bot_token_account);
             }
             self.emit_paper_positions(None);
         }
@@ -122,9 +124,6 @@ impl ShadowTrader {
             return;
         }
         if trigger.venue != Venue::PumpFun || trigger.mint == WSOL_MINT {
-            return;
-        }
-        if self.exits.get_position(&trigger.mint).is_some() {
             return;
         }
         let me = Arc::clone(self);
@@ -177,15 +176,17 @@ impl ShadowTrader {
         let mint_s = bs58_pk(&trigger.mint);
         let sym = mint_s[..mint_s.len().min(5)].to_string();
 
+        // Synthesize a unique per-position ephemeral token account key for Shadow pyramiding.
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut synthetic_ata = trigger.mint;
+        synthetic_ata[0..8].copy_from_slice(&seq.to_le_bytes());
+
         {
             let _guard = self.open_lock.lock().unwrap();
-            if self.exits.get_position(&trigger.mint).is_some() {
-                return;
-            }
             self.exits.register_position(ManagedPosition {
                 mint: trigger.mint,
                 pool_or_curve: trigger.pool_pda,
-                bot_token_account: [0u8; 32],
+                bot_token_account: synthetic_ata,
                 venue: Venue::PumpFun,
                 is_token_2022,
                 opened_at_secs: now_secs(),
@@ -198,7 +199,7 @@ impl ShadowTrader {
                 kol_id: Some(kol_id),
             });
             self.meta.insert(
-                trigger.mint,
+                synthetic_ata,
                 ShadowPosMeta {
                     symbol: sym,
                     entry_sol,
@@ -214,33 +215,41 @@ impl ShadowTrader {
         self.emit_paper_positions(None);
     }
 
-    /// 0-slot / 1-slot mirrored exit in Shadow Mode when any watchlist wallet sells a held mint.
-    pub fn on_mirror_exit(&self, mint: PubkeyBytes) {
+    /// 0-slot / 1-slot mirrored exit in Shadow Mode when the originating watchlist wallet sells.
+    pub fn on_mirror_exit(&self, ata: PubkeyBytes) {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        let _ = self.close_shadow_position(mint, "Mirror watchlist exit");
+        let _ = self.close_shadow_position(ata, "Mirror watchlist exit");
     }
 
     pub fn manual_sell(&self, mint: PubkeyBytes, _pct: u8) -> bool {
-        self.close_shadow_position(mint, "Manual paper sell")
+        let positions = self.exits.get_positions_by_mint(&mint);
+        let mut closed_any = false;
+        for pos in positions {
+            if self.close_shadow_position(pos.bot_token_account, "Manual paper sell") {
+                closed_any = true;
+            }
+        }
+        closed_any
     }
 
-    fn close_shadow_position(&self, mint: PubkeyBytes, reason: &str) -> bool {
-        let Some(pos) = self.exits.get_position(&mint) else {
+    fn close_shadow_position(&self, ata: PubkeyBytes, reason: &str) -> bool {
+        let Some(pos) = self.exits.get_by_ata(&ata) else {
             return false;
         };
-        let meta = self.meta.remove(&mint).map(|(_, m)| m);
-        self.exits.remove_position(&mint);
+        let meta = self.meta.remove(&ata).map(|(_, m)| m);
+        self.exits.remove_by_ata(&ata);
 
         let cur_px = meta.as_ref().map(|m| m.last_price_sol).unwrap_or(0.0);
         let ui_tokens = pos.token_balance as f64 / 1e6;
         let proceeds = (ui_tokens * cur_px * 0.99).max(0.0);
         let pnl = proceeds - pos.entry_sol;
-        let mint_s = bs58_pk(&mint);
+        let mint_s = bs58_pk(&pos.mint);
+        let ata_s = bs58_pk(&ata);
 
         let closed_rec = json!({
-            "id": format!("paper_{}", &mint_s[..mint_s.len().min(12)]),
+            "id": format!("paper_{}", &ata_s[..ata_s.len().min(12)]),
             "mint": mint_s,
             "symbol": meta.as_ref().map(|m| m.symbol.clone()).unwrap_or_else(|| mint_s[..mint_s.len().min(5)].to_string()),
             "venue": pos.venue,
@@ -263,7 +272,8 @@ impl ShadowTrader {
             .into_iter()
             .map(|p| {
                 let m = bs58_pk(&p.mint);
-                let meta = self.meta.get(&p.mint);
+                let ata_s = bs58_pk(&p.bot_token_account);
+                let meta = self.meta.get(&p.bot_token_account);
                 let px = meta.as_ref().map(|x| x.last_price_sol).unwrap_or(0.0);
                 let sym = meta
                     .as_ref()
@@ -271,7 +281,7 @@ impl ShadowTrader {
                     .unwrap_or_else(|| m[..m.len().min(5)].to_string());
                 let ui_tokens = p.token_balance as f64 / 1e6;
                 json!({
-                    "id": format!("paper_{}", &m[..m.len().min(12)]),
+                    "id": format!("paper_{}", &ata_s[..ata_s.len().min(12)]),
                     "mint": m,
                     "symbol": sym,
                     "venue": p.venue,
@@ -315,12 +325,12 @@ impl ShadowTrader {
             for pos in open {
                 if let Some((v_tok, v_sol, complete)) = self.fetch_curve(&pos.pool_or_curve).await {
                     if complete {
-                        self.close_shadow_position(pos.mint, "Curve graduated");
+                        self.close_shadow_position(pos.bot_token_account, "Curve graduated");
                         continue;
                     }
                     if v_tok > 0.0 {
                         let px = (v_sol as f64 / 1e9) / v_tok;
-                        if let Some(mut m) = self.meta.get_mut(&pos.mint) {
+                        if let Some(mut m) = self.meta.get_mut(&pos.bot_token_account) {
                             m.last_price_sol = px;
                         }
                     }

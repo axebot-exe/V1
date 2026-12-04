@@ -243,8 +243,9 @@ pub struct ShredStreamIngestor {
     bus: OpportunityBus,
     telemetry: Option<TelemetryEmitter>,
     latest_slot: Arc<AtomicU64>,
-    mirror_exit_watcher: std::sync::RwLock<Option<(Arc<crate::exits::ExitEngine>, mpsc::Sender<PubkeyBytes>)>>,
-    shadow_mirror_exit_watcher: std::sync::RwLock<Option<(Arc<crate::exits::ExitEngine>, mpsc::Sender<PubkeyBytes>)>>,
+    /// Carries `(bot_token_account, sell_slot)` so pyramided positions close independently and 1-slot flips trigger non-nonce blasts.
+    mirror_exit_watcher: std::sync::RwLock<Option<(Arc<crate::exits::ExitEngine>, mpsc::Sender<(PubkeyBytes, u64)>)>>,
+    shadow_mirror_exit_watcher: std::sync::RwLock<Option<(Arc<crate::exits::ExitEngine>, mpsc::Sender<(PubkeyBytes, u64)>)>>,
 }
 
 impl ShredStreamIngestor {
@@ -268,7 +269,7 @@ impl ShredStreamIngestor {
     pub fn set_mirror_exit_watcher(
         &self,
         exits: Arc<crate::exits::ExitEngine>,
-        tx: mpsc::Sender<PubkeyBytes>,
+        tx: mpsc::Sender<(PubkeyBytes, u64)>,
     ) {
         if let Ok(mut g) = self.mirror_exit_watcher.write() {
             *g = Some((exits, tx));
@@ -278,7 +279,7 @@ impl ShredStreamIngestor {
     pub fn set_shadow_mirror_exit_watcher(
         &self,
         exits: Arc<crate::exits::ExitEngine>,
-        tx: mpsc::Sender<PubkeyBytes>,
+        tx: mpsc::Sender<(PubkeyBytes, u64)>,
     ) {
         if let Ok(mut g) = self.shadow_mirror_exit_watcher.write() {
             *g = Some((exits, tx));
@@ -289,12 +290,12 @@ impl ShredStreamIngestor {
         self.latest_slot.load(Ordering::Relaxed)
     }
 
-    /// Checks if `tx` is a Pump.fun sell by any enabled watchlist wallet on any open position
-    /// (supports 0-slot and 1-slot mirror flips like `886Di3fCbfpS` and cross-watchlist exits like `nnnFV4`).
+    /// Checks if `tx` is a Pump.fun sell by a tracked watchlist wallet on any open position
+    /// opened by that wallet (supports pyramided positions on the same mint + 1-slot mirror flips).
     fn check_mirror_exit(
         &self,
         tx: &DecodedTx,
-        watcher: &std::sync::RwLock<Option<(Arc<crate::exits::ExitEngine>, mpsc::Sender<PubkeyBytes>)>>,
+        watcher: &std::sync::RwLock<Option<(Arc<crate::exits::ExitEngine>, mpsc::Sender<(PubkeyBytes, u64)>)>>,
     ) {
         let Ok(guard) = watcher.read() else { return };
         let Some((exits, exit_tx)) = guard.as_ref() else { return };
@@ -302,8 +303,13 @@ impl ShredStreamIngestor {
             return;
         }
         let watchlist = self.detector.watchlist();
-        let is_watchlist_signer = tx.signers.iter().any(|s| watchlist.contains_enabled(s));
-        if !is_watchlist_signer {
+        let selling_wallets: Vec<PubkeyBytes> = tx
+            .signers
+            .iter()
+            .copied()
+            .filter(|s| watchlist.contains_enabled(s))
+            .collect();
+        if selling_wallets.is_empty() {
             return;
         }
 
@@ -317,7 +323,6 @@ impl ShredStreamIngestor {
                 && ix.data.len() == 1
                 && ix.data[0] == 9
         });
-        // Router-wrapped buys transfer >= 0.05 SOL via SystemProgram::Transfer; sells only pay small tips.
         let has_large_sol_buy_transfer = tx.instructions.iter().any(|ix| {
             ix.program_id == crate::executor::SYSTEM_PROGRAM_ID
                 && ix.data.len() >= 12
@@ -326,6 +331,12 @@ impl ShredStreamIngestor {
         });
 
         for pos in exits.list_positions() {
+            // Only close positions opened by the selling wallet (so pyramided positions from other wallets stay open).
+            if let Some(ref opener) = pos.kol_wallet {
+                if !selling_wallets.contains(opener) {
+                    continue;
+                }
+            }
             let is_direct_sell = tx.instructions.iter().any(|ix| {
                 ix.program_id == PUMPFUN_PROGRAM_ID
                     && ix.accounts.contains(&pos.mint)
@@ -336,8 +347,6 @@ impl ShredStreamIngestor {
                 ix.program_id == crate::executor::ASSOCIATED_TOKEN_PROGRAM_ID
                     && ix.accounts.contains(&pos.mint)
             });
-            // Router-wrapped sell (e.g. Grozoe2 standard-ATA sell or nnnFV4 SellV3 router):
-            // triggers on CloseAccount OR any non-buy router tx touching (mint, Pump.fun) without a buy transfer / ATA create.
             let is_router_sell = !is_direct_sell
                 && !is_known_buy
                 && (has_close_account || (!has_large_sol_buy_transfer && !creates_mint_ata))
@@ -346,7 +355,7 @@ impl ShredStreamIngestor {
                 });
 
             if is_direct_sell || is_router_sell {
-                let _ = exit_tx.try_send(pos.mint);
+                let _ = exit_tx.try_send((pos.bot_token_account, tx.slot));
             }
         }
     }

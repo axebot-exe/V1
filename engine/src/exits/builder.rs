@@ -20,6 +20,9 @@ pub struct SellTxParams {
     pub min_sol_output: u64,
     pub current_slot: u64,
     pub close_on_full_exit: bool,
+    /// True on emergency 1-slot flips (`sell_slot <= opened_slot + 2`): omits `advanceNonce`
+    /// and blasts recent-blockhash tipped copies simultaneously (`E2x1` Section 5).
+    pub emergency_non_nonce_blast: bool,
     pub cpi_accounts: Vec<AccountMetaSpec>,
 }
 

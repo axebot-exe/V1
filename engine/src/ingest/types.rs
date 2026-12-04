@@ -90,7 +90,7 @@ impl Default for CopyTradeConfig {
         Self {
             copy_ratio: 0.70,
             min_buy_lamports: 200_000_000,     // 0.20 SOL
-            max_buy_lamports: 1_010_000_000,   // 1.01 SOL
+            max_buy_lamports: 1_130_000_000,   // 1.13 SOL (verified across 3,500-tx E2x1 report)
             default_buy_lamports: 500_000_000, // 0.50 SOL
             slippage_bps: 2500,                // 25% slippage buffer
         }
