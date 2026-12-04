@@ -11,7 +11,7 @@ import type { Kol, QuoteAsset } from '@/lib/types';
 
 const QUOTES: QuoteAsset[] = ['SOL', 'WSOL', 'USDC', 'BONK'];
 const MARGIN_HINT: Record<QuoteAsset, string> = {
-  SOL: 'Trigger when the wallet’s SOL balance drops by more than this (SOL).',
+  SOL: 'Triggers on Pump.fun buy/sell instructions & SPL/Token-2022 balance deltas (works even when dSOL = 0). Minimum spend margin in SOL.',
   WSOL: 'Trigger on a WSOL account balance drop larger than this (WSOL).',
   USDC: 'Trigger on a USDC account balance drop larger than this (USDC).',
   BONK: 'Trigger on a BONK account balance drop larger than this (BONK).',

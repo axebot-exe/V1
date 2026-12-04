@@ -191,8 +191,7 @@ export function LandersTab() {
         </div>
         <SelectField path="landers.tx.version" label="Transaction version" options={[{ value: 'v0', label: 'v0 (E2x1 native — 0 ALTs)' }, { value: 'v1', label: 'v1 (legacy compat)' }, { value: 'legacy', label: 'legacy' }]} />
         <NumField path="landers.tx.compute_unit_limit" label="computeUnitLimit" unit="CU" />
-        <NumField path="landers.tx.loaded_accounts_data_size_limit" label="loadedAccountsDataSizeLimit" unit="bytes" />
-        <NumField path="landers.tx.priority_fee_lamports" label="priorityFee" unit="lamports" hint={`${fmtSol((f.draft.landers.tx.priority_fee_lamports || 0) / 1e9, 6)} SOL`} />
+        <NumField path="landers.tx.priority_fee_lamports" label="Tipped relay priorityFee" unit="lamports" hint={`${fmtSol((f.draft.landers.tx.priority_fee_lamports || 0) / 1e9, 6)} SOL (1M µL/CU) · Direct SWQoS buys auto-scale 12M–20.1M µL/CU`} />
         <NumField path="landers.max_hourly_burn_sol" label="Max hourly gas + tip burn" unit="SOL" hint="Engine pauses itself when the rolling hour exceeds this." />
       </Section>
     </div>
