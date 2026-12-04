@@ -1019,6 +1019,19 @@ export class ControlPlane extends EventEmitter {
     return { accepted: true, mint, pct };
   }
 
+  resetPaperPnl(a: Actor) {
+    const delClosed = this.db.raw.prepare("DELETE FROM closed_positions WHERE id LIKE 'cl_paper_%'").run();
+    this.db.raw.prepare("UPDATE kols SET wins = 0, losses = 0, realized_sol = 0").run();
+    if (this.rt) {
+      this.rt.closed = this.rt.closed.filter((c) => !c.id.startsWith('cl_paper_'));
+      this.rt.session = { ...this.rt.session, startedAt: Date.now(), realizedSol: 0, fills: 0, bursts: 0 };
+      this.publish({ type: 'session_updated', ts: Date.now(), session: this.rt.session });
+    }
+    this.publish({ type: 'kols_updated', ts: Date.now(), kols: this.db.listKols() });
+    this.db.audit({ ...a, action: 'paper.reset', target: 'paper_pnl', detail: { deletedClosed: Number(delClosed.changes ?? 0) } });
+    return { ok: true, deletedClosed: Number(delClosed.changes ?? 0) };
+  }
+
   async nonce(input: z.infer<typeof NonceInput>, a: Actor) {
     const result = await this.engine.command({ type: 'nonce', action: input.action, count: input.count, pubkey: input.pubkey })
       .catch((e: Error) => { throw new HttpError(422, e.message); });

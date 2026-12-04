@@ -77,6 +77,7 @@ export function routes(env: Env, db: Db, cp: ControlPlane): Route[] {
 
     // ---------- engine ----------
     { method: 'POST', path: '/api/engine/control', auth: true, limit: 'write', handler: (c) => cp.control(parse(ControlInput, c.body), actor(c)) },
+    { method: 'POST', path: '/api/paper/reset', auth: true, limit: 'write', handler: (c) => cp.resetPaperPnl(actor(c)) },
 
     // ---------- positions ----------
     { method: 'GET', path: '/api/positions', auth: true, limit: 'read', handler: () => cp.positions() },
