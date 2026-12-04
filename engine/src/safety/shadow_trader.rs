@@ -23,6 +23,13 @@ use crate::ingest::shredstream::ShredStreamIngestor;
 use crate::ingest::state::CurveCache;
 use crate::ingest::types::{PubkeyBytes, TriggerEvent, TriggerKind, Venue, WSOL_MINT};
 
+/// Realistic `E2x1` execution costs & `+1` slot landing simulation for Paper Mode (`SHADOW`).
+const SHADOW_LANDING_DELAY_MS: u64 = 400; // ~1 Solana slot (+0/+1 slot landing realism)
+const BUY_FEE_STD_SOL: f64 = 0.001_205;   // Direct SWQoS 12M uL/CU (standard)
+const BUY_FEE_URGENT_SOL: f64 = 0.002_015; // Direct SWQoS 20.1M uL/CU (>= 0.60 SOL buy)
+const SELL_FEE_TIPPED_SOL: f64 = 0.001_155; // Avg Astralane (0.001205) / Helius+Jito (0.001105)
+const SELL_FEE_1SLOT_REVERTS_SOL: f64 = 0.000_210; // 2 losing Custom:3012 copies (2 x 0.000105)
+
 #[derive(Debug, Clone)]
 struct ShadowPosMeta {
     symbol: String,
@@ -187,7 +194,20 @@ impl ShadowTrader {
                 ..
             } => (kol_id.clone(), *kol_wallet, *buy_size_lamports),
         };
-        let entry_sol = buy_lamports as f64 / 1e9;
+        let buy_sol = buy_lamports as f64 / 1e9;
+        let buy_fee_sol = if buy_sol >= 0.60 {
+            BUY_FEE_URGENT_SOL
+        } else {
+            BUY_FEE_STD_SOL
+        };
+        let total_entry_sol = buy_sol + buy_fee_sol;
+
+        // Simulate realistic ~1-slot (+400ms) landing latency so we fill at post-KOL-buy curve reserves
+        tokio::time::sleep(Duration::from_millis(SHADOW_LANDING_DELAY_MS)).await;
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+
         // Never fall back to a fake 30 SOL initial curve — if live reserves are unavailable, skip
         // to prevent phantom +200% or frozen 0.0% Paper PnL.
         let Some((v_tok, v_sol, complete)) = self.resolve_curve(&trigger.pool_pda).await else {
@@ -202,11 +222,11 @@ impl ShadowTrader {
             return;
         }
         let v_sol_f = v_sol as f64 / 1e9;
-        let net_sol = entry_sol * 0.99; // 1% Pump.fun fee
+        let net_sol = buy_sol * 0.99; // 1% Pump.fun fee
         let tokens_out_ui = (v_tok * net_sol) / (v_sol_f + net_sol);
         let raw_tokens = (tokens_out_ui * 1e6).round().max(1.0) as u64;
         let unit_px = if tokens_out_ui > 0.0 {
-            entry_sol / tokens_out_ui
+            total_entry_sol / tokens_out_ui
         } else {
             0.0
         };
@@ -218,6 +238,10 @@ impl ShadowTrader {
         let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut synthetic_ata = trigger.mint;
         synthetic_ata[0..8].copy_from_slice(&seq.to_le_bytes());
+        let landed_slot = self
+            .shredstream
+            .latest_slot()
+            .max(trigger.trigger_slot.saturating_add(1));
 
         {
             let _guard = self.open_lock.lock().unwrap();
@@ -228,8 +252,8 @@ impl ShadowTrader {
                 venue: Venue::PumpFun,
                 is_token_2022,
                 opened_at_secs: now_secs(),
-                opened_slot: self.shredstream.latest_slot().max(trigger.trigger_slot),
-                entry_sol,
+                opened_slot: landed_slot,
+                entry_sol: total_entry_sol,
                 token_balance: raw_tokens,
                 initial_tokens: tokens_out_ui,
                 dex_accounts: trigger.dex_accounts.clone(),
@@ -240,52 +264,78 @@ impl ShadowTrader {
                 synthetic_ata,
                 ShadowPosMeta {
                     symbol: sym,
-                    entry_sol,
+                    entry_sol: total_entry_sol,
                     last_price_sol: unit_px,
                 },
             );
         }
         info!(
             mint = %mint_s,
-            entry_sol = format!("{entry_sol:.4}"),
-            "Shadow copy-trade BUY opened (live curve reserves)"
+            buy_sol = format!("{buy_sol:.4}"),
+            fee_sol = format!("{buy_fee_sol:.6}"),
+            landed_slot,
+            "Shadow copy-trade BUY opened (+1 slot simulated landing & E2x1 SWQoS fee)"
         );
         self.emit_paper_positions(None);
     }
 
-    /// 0-slot / 1-slot mirrored exit in Shadow Mode when the originating watchlist wallet sells.
-    pub fn on_mirror_exit(&self, ata: PubkeyBytes) {
+    /// 0-slot / 1-slot mirrored exit in Shadow Mode when the originating watchlist wallet sells
+    /// (includes realistic ~1-slot landing delay + tipped sell fee).
+    pub fn on_mirror_exit(self: &Arc<Self>, ata: PubkeyBytes) {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        let _ = self.close_shadow_position(ata, "Mirror watchlist exit");
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(SHADOW_LANDING_DELAY_MS)).await;
+            let _ = me.close_shadow_position(ata, "Mirror watchlist exit");
+        });
     }
 
-    pub fn manual_sell(&self, mint: PubkeyBytes, pct: u8) -> bool {
+    pub fn manual_sell(self: &Arc<Self>, mint: PubkeyBytes, pct: u8) -> bool {
         self.manual_sell_for_kol(mint, None, pct)
     }
 
     /// Closes shadow positions on `mint`, optionally scoped to a single `kol_id`
     /// so cross-KOL mirror sells on the same mint never close another wallet's runner.
-    pub fn manual_sell_for_kol(&self, mint: PubkeyBytes, kol_id: Option<&str>, _pct: u8) -> bool {
+    pub fn manual_sell_for_kol(self: &Arc<Self>, mint: PubkeyBytes, kol_id: Option<&str>, _pct: u8) -> bool {
         let positions = self.exits.get_positions_by_mint(&mint);
-        let reason = if kol_id.is_some() {
+        let is_mirror = kol_id.is_some();
+        let reason = if is_mirror {
             "Mirror watchlist exit"
         } else {
             "Manual paper sell"
         };
-        let mut closed_any = false;
-        for pos in positions {
-            if let Some(target_kol) = kol_id {
-                if pos.kol_id.as_deref() != Some(target_kol) {
-                    continue;
+        let matching: Vec<PubkeyBytes> = positions
+            .into_iter()
+            .filter(|pos| {
+                kol_id
+                    .map(|target| pos.kol_id.as_deref() == Some(target))
+                    .unwrap_or(true)
+            })
+            .map(|pos| pos.bot_token_account)
+            .collect();
+        if matching.is_empty() {
+            return false;
+        }
+        if is_mirror {
+            let me = Arc::clone(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(SHADOW_LANDING_DELAY_MS)).await;
+                for ata in matching {
+                    let _ = me.close_shadow_position(ata, reason);
+                }
+            });
+            true
+        } else {
+            let mut closed_any = false;
+            for ata in matching {
+                if self.close_shadow_position(ata, reason) {
+                    closed_any = true;
                 }
             }
-            if self.close_shadow_position(pos.bot_token_account, reason) {
-                closed_any = true;
-            }
+            closed_any
         }
-        closed_any
     }
 
     fn close_shadow_position(&self, ata: PubkeyBytes, reason: &str) -> bool {
@@ -295,19 +345,32 @@ impl ShadowTrader {
         let meta = self.meta.remove(&ata).map(|(_, m)| m);
         self.exits.remove_by_ata(&ata);
 
-        // Prefer live Yellowstone Geyser CurveCache spot price at exit (prevents stale -1.0% flat exits)
-        let live_px = self.curves.get(&pos.pool_or_curve).and_then(|c| {
-            if c.virtual_token_reserves > 0 && c.virtual_sol_reserves > 0 {
-                Some((c.virtual_sol_reserves as f64 / 1e9) / (c.virtual_token_reserves as f64 / 1e6))
-            } else {
-                None
-            }
-        });
-        let cur_px = live_px
-            .or_else(|| meta.as_ref().map(|m| m.last_price_sol))
-            .unwrap_or(0.0);
         let ui_tokens = pos.token_balance as f64 / 1e6;
-        let proceeds = (ui_tokens * cur_px * 0.99).max(0.0);
+        // Prefer exact x*y=k AMM sell output from live Yellowstone Geyser CurveCache reserves
+        let gross_proceeds = if let Some(c) = self.curves.get(&pos.pool_or_curve) {
+            if c.virtual_token_reserves > 0 && c.virtual_sol_reserves > 0 {
+                let v_tok = c.virtual_token_reserves as f64 / 1e6;
+                let v_sol = c.virtual_sol_reserves as f64 / 1e9;
+                ((v_sol * ui_tokens) / (v_tok + ui_tokens)) * 0.99
+            } else {
+                let cur_px = meta.as_ref().map(|m| m.last_price_sol).unwrap_or(0.0);
+                ui_tokens * cur_px * 0.99
+            }
+        } else {
+            let cur_px = meta.as_ref().map(|m| m.last_price_sol).unwrap_or(0.0);
+            ui_tokens * cur_px * 0.99
+        };
+
+        // Deduct realistic E2x1 tipped sell cost (+ 2 losing Custom:3012 copies on 1-slot emergency flips)
+        let cur_slot = self.shredstream.latest_slot();
+        let is_emergency_flip = cur_slot > 0 && cur_slot <= pos.opened_slot.saturating_add(2);
+        let sell_fee_sol = SELL_FEE_TIPPED_SOL
+            + if is_emergency_flip {
+                SELL_FEE_1SLOT_REVERTS_SOL
+            } else {
+                0.0
+            };
+        let proceeds = (gross_proceeds - sell_fee_sol).max(0.0);
         let pnl = proceeds - pos.entry_sol;
         let mint_s = bs58_pk(&pos.mint);
         let ata_s = bs58_pk(&ata);
