@@ -360,6 +360,13 @@ export class ControlPlane extends EventEmitter {
     }
     if (!rt) { if (e.type !== 'nonces') this.rt = this.engine.runtime(); if (!this.rt) return; }
     const r = this.rt!;
+    if ((e as { type: string }).type === 'paper_positions_updated') {
+      const rawEv = e as unknown as { ts: number; positions: Position[]; closed?: ClosedPosition & { exitSol?: number } };
+      if (rawEv.closed && typeof rawEv.closed.proceedsSol !== 'number' && typeof rawEv.closed.exitSol === 'number') {
+        rawEv.closed.proceedsSol = rawEv.closed.exitSol;
+      }
+      e = { type: 'position_updated', ts: rawEv.ts, positions: rawEv.positions, closed: rawEv.closed, paper: true } as AdapterEvent;
+    }
     switch (e.type) {
       case 'nonces': {
         r.nonces = e.nonces;
@@ -433,14 +440,8 @@ export class ControlPlane extends EventEmitter {
       case 'tx_landed':
         if (e.signature) this.db.raw.prepare('UPDATE bursts SET winning_sig = ? WHERE id = ?').run(e.signature, e.burstId);
         break;
-      case 'paper_positions_updated' as unknown as TelemetryEvent['type']:
       case 'position_updated': {
-        const isPaperEvent = e.paper || (e as unknown as { type: string }).type === 'paper_positions_updated';
-        if (isPaperEvent) {
-          const rawClosed = e.closed as (ClosedPosition & { exitSol?: number }) | undefined;
-          if (rawClosed && typeof rawClosed.proceedsSol !== 'number' && typeof rawClosed.exitSol === 'number') {
-            rawClosed.proceedsSol = rawClosed.exitSol;
-          }
+        if (e.paper) {
           this.savedPaperPositions = [];
           const livePositions = r.positions.filter((p) => !p.id.startsWith('paper_'));
           const prevPaper = r.positions.filter((p) => p.id.startsWith('paper_'));
