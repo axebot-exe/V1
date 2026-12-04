@@ -1,27 +1,29 @@
 //! Multi-Lander Concurrent SWQoS Fan-Out Engine.
 //!
-//! Spawns parallel async tasks submitting distinct-signature transaction variants
-//! (varying durable nonce, tip account, and priority fee/tip) across all enabled
-//! SWQoS providers: Jito, Temporal/Nozomi, Stellium, LandX, Bloom/BlockRazor, Astralane, Glaive, Speed/FastLanes, Direct TPU.
+//! Keeps the existing 9-provider SWQoS landing stack intact (Jito, Temporal/Nozomi, Stellium,
+//! LandX, Bloom/BlockRazor, Astralane, Glaive, Speed/FastLanes, Direct TPU) while driving
+//! `E2x1`-style shared-nonce native v0 transactions so strictly one racing tx lands per trade.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tracing::{debug, info};
 
-use crate::ingest::{PubkeyBytes, TriggerEvent, TriggerKind, Venue};
+use crate::ingest::{CurveCache, PubkeyBytes, TriggerEvent, TriggerKind};
 use super::builder::{
-    BuildVariantParams, BuiltTransaction, TxBuilder, TxVersion, V1TransactionConfig,
-    TOKEN_2022_PROGRAM_ID,
+    generate_random_ephemeral_seed, BuildVariantParams, BuiltTransaction, TxBuilder,
+    V1TransactionConfig, DEFAULT_COMPUTE_UNIT_LIMIT, TOKEN_2022_PROGRAM_ID,
 };
 use super::nonce::NoncePool;
 use super::wire::{serialize_and_sign_tx, HotWalletSigner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum LanderId {
     Jito,
+    HeliusSender,
     Nozomi,
     Stellium,
     Landx,
@@ -80,6 +82,7 @@ pub struct LanderFanOut {
     http: reqwest::Client,
     signer: Option<Arc<HotWalletSigner>>,
     recent_blockhash: Arc<std::sync::RwLock<[u8; 32]>>,
+    tip_cursor: AtomicUsize,
 }
 
 impl LanderFanOut {
@@ -106,6 +109,7 @@ impl LanderFanOut {
             http,
             signer,
             recent_blockhash: Arc::new(std::sync::RwLock::new([0u8; 32])),
+            tip_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -115,11 +119,12 @@ impl LanderFanOut {
         }
     }
 
-    fn resolve_nonce_or_blockhash(&self, _idx: usize) -> Option<(PubkeyBytes, [u8; 32])> {
+    /// Acquires ONE durable nonce for the entire racing burst (shared across all landers
+    /// so the first tx to land advances the nonce and invalidates all losing duplicates).
+    fn resolve_shared_nonce_or_blockhash(&self) -> Option<(PubkeyBytes, [u8; 32])> {
         if let Some(n) = self.nonces.next_ready() {
             return Some((n.pubkey, n.nonce_hash));
         }
-        // Distinct priority_fee_lamports per variant guarantees unique Solana signatures even on shared blockhash.
         let bh = self.recent_blockhash.read().map(|g| *g).unwrap_or([0u8; 32]);
         if bh != [0u8; 32] {
             Some(([0u8; 32], bh))
@@ -136,22 +141,12 @@ impl LanderFanOut {
         self.builder.programs()
     }
 
-    pub fn set_mode_c_min_real_sol_lamports(&self, lamports: u64) {
-        self.builder.set_mode_c_min_real_sol_lamports(lamports);
-    }
-
-    pub fn set_launch_max_real_sol_lamports(&self, lamports: u64) {
-        self.builder.set_launch_max_real_sol_lamports(lamports);
-    }
-
     pub fn http_client(&self) -> reqwest::Client {
         self.http.clone()
     }
 
-    /// Generates distinct-signature Lighthouse-protected instant sell variants across ALL enabled EU landers:
-    /// - Fans out to every enabled lander (`0slot` 2, `Nozomi` 2, `BlockRazor` 2, `Astralane` 2, `Jito` 1 to avoid 429)
-    /// - Uses each lander's verified `max_tip_lamports` (guaranteed above dynamic min tip) + `100k` lamport priority fee
-    ///   so auto-exits, 100% manual sells, and panic exits land in 1 slot (~400ms).
+    /// Generates distinct-signature native Pump.fun sell variants across all enabled landers
+    /// sharing ONE durable nonce (eliminates `Custom: 3012` duplicate-sell reverts).
     #[allow(clippy::too_many_arguments)]
     pub fn build_sell_variants(
         &self,
@@ -159,45 +154,51 @@ impl LanderFanOut {
         landers: &[LanderConfig],
         hot_wallet: PubkeyBytes,
         bot_token_account: PubkeyBytes,
-        version: TxVersion,
         base_v1_cfg: V1TransactionConfig,
-        lookup_tables: &[PubkeyBytes],
     ) -> Vec<VariantDispatch> {
-        const SELL_PRIORITY_FEE_FLOOR: u64 = 100_000; // 0.0001 SOL instant sell priority fee
+        let Some((nonce_pubkey, nonce_hash)) = self.resolve_shared_nonce_or_blockhash() else {
+            return Vec::new();
+        };
+        let cu_limit = if base_v1_cfg.compute_unit_limit > 0 {
+            base_v1_cfg.compute_unit_limit
+        } else {
+            DEFAULT_COMPUTE_UNIT_LIMIT
+        };
+        let base_micro_lamports = base_v1_cfg
+            .priority_fee_lamports
+            .max(100_000)
+            .saturating_mul(1_000_000)
+            / (cu_limit.max(1) as u64);
 
+        let tip_base = self.tip_cursor.fetch_add(1, Ordering::Relaxed);
         let mut variants = Vec::new();
-        for lander in landers {
+        for (lander_idx, lander) in landers.iter().enumerate() {
             if !lander.enabled || lander.fanout == 0 {
                 continue;
             }
-            // Jito public endpoint enforces 1 req/s -> cap Jito sells to 1 tx; all other EU landers get 2 txs.
             let sell_fanout = if lander.id == LanderId::Jito {
                 1
             } else {
                 lander.fanout.min(2)
             };
             for idx in 0..sell_fanout {
-                let Some((nonce_pubkey, nonce_hash)) = self.resolve_nonce_or_blockhash(idx) else {
-                    break;
-                };
                 let tip_account = if lander.tip_accounts.is_empty() {
-                    hot_wallet
+                    [0u8; 32]
                 } else {
-                    lander.tip_accounts[idx % lander.tip_accounts.len()]
+                    lander.tip_accounts[(tip_base + idx) % lander.tip_accounts.len()]
                 };
-                // Keep sells cheap at each lander's verified `min_tip_lamports` (0.00105 SOL; Jito 0.0005 SOL)
-                // so bumping `max_tip_sol` (e.g. 0.0035 SOL) for Slot-0 buy priority never overpays on exits.
                 let tip_lamports = if lander.id == LanderId::Tpu {
                     0
                 } else {
                     lander.min_tip_lamports.max(100_000)
                 };
-
-                let mut v1_cfg = base_v1_cfg;
-                v1_cfg.priority_fee_lamports = v1_cfg
-                    .priority_fee_lamports
-                    .max(SELL_PRIORITY_FEE_FLOOR)
-                    .saturating_add((idx as u64) * 100);
+                // Direct TPU pays 0 tip and uses elevated priority fee (12M uL/CU); tipped paths use ~1M uL/CU.
+                let micro_lamports_per_cu = if lander.id == LanderId::Tpu {
+                    base_micro_lamports.max(12_000_000)
+                } else {
+                    base_micro_lamports.max(1_000_000)
+                }
+                .saturating_add(((lander_idx * 16 + idx) as u64) * 10);
 
                 let tx = self.builder.build_sell_tx(
                     sell_ixs.to_vec(),
@@ -207,9 +208,8 @@ impl LanderFanOut {
                     nonce_hash,
                     tip_account,
                     tip_lamports,
-                    version,
-                    v1_cfg,
-                    lookup_tables,
+                    cu_limit,
+                    micro_lamports_per_cu,
                 );
                 variants.push(VariantDispatch {
                     lander: lander.id,
@@ -225,122 +225,114 @@ impl LanderFanOut {
         variants
     }
 
-    /// Generates distinct-signature variants across all enabled SWQoS providers.
+    /// Generates distinct-signature native Pump.fun buy variants across all enabled landers
+    /// sharing ONE durable nonce and ONE ephemeral 12-char random hex token account seed.
+    /// Fires simultaneously at 0ms (`E2x1` 4-way race) with urgency-scaled Direct SWQoS fee tier
+    /// (`12M uL/CU` standard, `20.1M uL/CU` high-urgency) and live `CurveCache` slippage floor.
     #[allow(clippy::too_many_arguments)]
     pub fn build_variants(
         &self,
         trigger: &TriggerEvent,
         landers: &[LanderConfig],
         hot_wallet: PubkeyBytes,
-        version: TxVersion,
         base_v1_cfg: V1TransactionConfig,
-        lookup_tables: &[PubkeyBytes],
-        buy_slot_ttl: u64,
         slippage_bps: u64,
+        curves: Option<&CurveCache>,
     ) -> Vec<VariantDispatch> {
+        let Some((nonce_pubkey, nonce_hash)) = self.resolve_shared_nonce_or_blockhash() else {
+            return Vec::new();
+        };
+        let ephemeral_seed = generate_random_ephemeral_seed(&trigger.mint, trigger.trigger_slot);
+        let is_token_2022_mint = trigger.dex_accounts.get(8) == Some(&TOKEN_2022_PROGRAM_ID);
+
+        // Compute E2x1 slippage-buffered min_tokens_out (20%–38% buffer):
+        // 1. Prefer live Yellowstone Geyser `CurveCache` x*y=k spot quote with a single `slippage_bps` buffer
+        //    (avoids double-slippage when the copied trader's `buy_exact_sol_in` is already slippage-floored).
+        // 2. Fall back to scaled `copied_tokens_out` when the bonding curve isn't cached yet.
+        let (buy_size_lamports, estimated_kol_spend, min_tokens_out) = match &trigger.kind {
+            TriggerKind::KolBuy {
+                estimated_kol_spend,
+                buy_size_lamports,
+                copied_tokens_out,
+                ..
+            } => {
+                let min_out = if let Some(quoted) = curves.and_then(|c| {
+                    c.quote_buy_exact_sol_in(&trigger.pool_pda, *buy_size_lamports, slippage_bps)
+                }) {
+                    quoted
+                } else if *copied_tokens_out > 0 && *estimated_kol_spend > 0 {
+                    let scaled = (*copied_tokens_out as u128)
+                        .saturating_mul(*buy_size_lamports as u128)
+                        / (*estimated_kol_spend as u128);
+                    let slip = slippage_bps.clamp(500, 5000) as u128;
+                    ((scaled.saturating_mul(10_000 - slip)) / 10_000).max(1) as u64
+                } else {
+                    1
+                };
+                (*buy_size_lamports, *estimated_kol_spend, min_out)
+            }
+        };
+
+        // Urgency-based Direct SWQoS tier (`E2x1` Section 5):
+        // Standard = 12M uL/CU (0.001205 SOL, exact parity with Astralane);
+        // High-urgency (>= 0.60 SOL our buy or >= 0.80 SOL copied spend) = 20.1M uL/CU (0.002015 SOL).
+        let is_high_urgency =
+            buy_size_lamports >= 600_000_000 || estimated_kol_spend >= 800_000_000;
+
+        let cu_limit = if base_v1_cfg.compute_unit_limit > 0 {
+            base_v1_cfg.compute_unit_limit
+        } else {
+            DEFAULT_COMPUTE_UNIT_LIMIT
+        };
+        let base_micro_lamports = base_v1_cfg
+            .priority_fee_lamports
+            .max(100_000)
+            .saturating_mul(1_000_000)
+            / (cu_limit.max(1) as u64);
+
+        let tip_base = self.tip_cursor.fetch_add(1, Ordering::Relaxed);
         let mut variants = Vec::new();
         for (lander_idx, lander) in landers.iter().enumerate() {
             if !lander.enabled || lander.fanout == 0 {
                 continue;
             }
             for idx in 0..lander.fanout {
-                let Some((nonce_pubkey, nonce_hash)) = self.resolve_nonce_or_blockhash(idx) else {
-                    break;
-                };
                 let tip_account = if lander.tip_accounts.is_empty() {
-                    hot_wallet
+                    [0u8; 32]
                 } else {
-                    lander.tip_accounts[idx % lander.tip_accounts.len()]
+                    lander.tip_accounts[(tip_base + idx) % lander.tip_accounts.len()]
                 };
-                // Strict Slot +0 for contested KOL backruns; Track B velocity-gated launches capped at Slot +0..+2.
-                // Keep Wave 1 (0ms, max_tip) / Wave 2 (+25ms on KOL Slot-0 or +40/+95ms on Track B, min_tip) to avoid 429 spikes & TPU fee burn.
-                let is_kol_trigger = matches!(trigger.kind, TriggerKind::KolBuy { .. });
-                let effective_ttl = if is_kol_trigger { 0 } else { buy_slot_ttl.min(2) };
-                let tier_a_count = (lander.fanout + 1) / 2;
-                let is_tier_a = lander.fanout <= 1 || idx < tier_a_count;
-                let is_final_wave = !is_tier_a && idx + 1 == lander.fanout;
-                let variant_ttl = if is_tier_a || effective_ttl == 0 {
+                let tip_lamports = if lander.id == LanderId::Tpu {
                     0
                 } else {
-                    effective_ttl.clamp(1, 2)
-                };
-                let tip_lamports = if is_tier_a {
-                    lander.max_tip_lamports
-                } else {
-                    lander.min_tip_lamports
-                };
-                let delay_ms = if is_tier_a {
-                    0
-                } else if is_kol_trigger {
-                    25
-                } else if is_final_wave {
-                    95
-                } else {
-                    40
+                    lander.max_tip_lamports.max(lander.min_tip_lamports)
                 };
 
-                // Tiny 100-lamport priority fee jitter per variant (Fhbh1D pattern: ~0.000007 SOL failed tx cost)
-                // so every signature is guaranteed distinct while 99.9% of the bribe stays in the conditional tip.
-                let mut v1_cfg = base_v1_cfg;
-                let base_prio = if lander.id == LanderId::Tpu {
-                    // Direct TPU pays 0 SWQoS tip -> dynamically scale priority fee instead of flat 1000 lamports.
-                    if is_tier_a {
-                        v1_cfg.priority_fee_lamports.max(150_000)
+                // Simultaneous 0ms race across all enabled channels (Astralane / Helius Sender / Jito / SWQoS)
+                let delay_ms = 0;
+
+                // Tipped paths: 1M uL/CU; Direct SWQoS/TPU: 12M uL/CU (standard) or 20.1M uL/CU (high-urgency)
+                let micro_lamports_per_cu = if lander.id == LanderId::Tpu {
+                    if is_high_urgency {
+                        base_micro_lamports.max(20_100_000)
                     } else {
-                        v1_cfg.priority_fee_lamports.max(75_000)
+                        base_micro_lamports.max(12_000_000)
                     }
                 } else {
-                    v1_cfg.priority_fee_lamports
-                };
-                v1_cfg.priority_fee_lamports = base_prio
-                    .saturating_add(((lander_idx * 16 + idx) as u64) * 100);
-
-                let is_token_2022_mint = match trigger.venue {
-                    Venue::PumpSwap | Venue::RaydiumLaunchLab => {
-                        trigger.dex_accounts.get(11) == Some(&TOKEN_2022_PROGRAM_ID)
-                    }
-                    _ => trigger.dex_accounts.get(8) == Some(&TOKEN_2022_PROGRAM_ID),
-                };
-                let use_standalone_guard_for_pumpswap = trigger.venue == Venue::PumpSwap;
-                // Compute on-chain Pump.fun slippage cap (`min_tokens_out`) from Slot-0 x*y=k reserves
-                // so pre-pumped sniper tops (>slippage_bps above post-dev-buy price) revert with 0 SOL tip paid.
-                let min_tokens_out: u64 = match &trigger.kind {
-                    TriggerKind::ZeroBlockLaunch {
-                        dev_buy_lamports,
-                        initial_dev_buy_lamports,
-                        ..
-                    } if trigger.venue == Venue::PumpFun => {
-                        const V_SOL_INIT: u128 = 30_000_000_000;
-                        const V_TOK_INIT: u128 = 1_073_000_000_000_000;
-                        const K: u128 = V_SOL_INIT * V_TOK_INIT;
-                        if *initial_dev_buy_lamports == 0 {
-                            1
-                        } else {
-                        let dev_in = (*initial_dev_buy_lamports as u128 * 9875) / 10_000;
-                        let v_sol = V_SOL_INIT + dev_in;
-                        let v_tok = K / v_sol;
-                        let net_in = ((*dev_buy_lamports).clamp(10_000_000, 50_000_000_000) as u128 * 9875) / 10_000;
-                        let expected = (v_tok * net_in) / (v_sol + net_in);
-                        let slip = slippage_bps.clamp(800, 3500) as u128;
-                        let floored = (expected * (10_000 - slip)) / 10_000;
-                        (floored as u64).max(1)
-                        }
-                    }
-                    _ => 1,
-                };
+                    base_micro_lamports.max(1_000_000)
+                }
+                .saturating_add(((lander_idx * 16 + idx) as u64) * 10);
 
                 let params = BuildVariantParams {
-                    version,
-                    v1_config: v1_cfg,
-                    lookup_tables: lookup_tables.to_vec(),
                     hot_wallet,
                     nonce_account: nonce_pubkey,
                     nonce_hash,
                     tip_account,
                     tip_lamports,
-                    buy_slot_ttl: variant_ttl,
+                    compute_unit_limit: cu_limit,
+                    micro_lamports_per_cu,
                     is_token_2022_mint,
-                    use_standalone_guard_for_pumpswap,
+                    ephemeral_seed: ephemeral_seed.clone(),
                     min_tokens_out,
                 };
                 let tx = self.builder.build_buy_tx(trigger, &params);
@@ -403,7 +395,6 @@ impl LanderFanOut {
             }
         }
 
-        // Zero-latency-impact post-burst per-lander breakdown so 429 / 400 / tip-too-low errors are never invisible.
         let mut by_lander: std::collections::BTreeMap<String, (usize, usize, Option<String>)> =
             std::collections::BTreeMap::new();
         for r in &results {
@@ -495,6 +486,7 @@ async fn submit_variant(
 
     static ZEROSLOT_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static ASTRALANE_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static HELIUS_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static NOZOMI_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     static BLOCKRAZOR_KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
@@ -511,6 +503,10 @@ async fn submit_variant(
                 ASTRALANE_KEY
                     .get_or_init(|| std::env::var("WHAL_ASTRALANE_API_KEY").ok().filter(|s| !s.is_empty()))
                     .clone()
+            } else if target_url.contains("helius-rpc.com") || v.lander == LanderId::HeliusSender {
+                HELIUS_KEY
+                    .get_or_init(|| std::env::var("WHAL_HELIUS_API_KEY").ok().filter(|s| !s.is_empty()))
+                    .clone()
             } else if target_url.contains("nozomi.temporal.xyz") {
                 NOZOMI_KEY
                     .get_or_init(|| std::env::var("WHAL_NOZOMI_API_KEY").ok().filter(|s| !s.is_empty()))
@@ -523,7 +519,7 @@ async fn submit_variant(
                 None
             }
         });
-    if target_url.contains("0slot.trade") && !target_url.contains("api-key=") {
+    if (target_url.contains("0slot.trade") || target_url.contains("helius-rpc.com")) && !target_url.contains("api-key=") {
         if let Some(ref tok) = effective_tok {
             let sep = if target_url.contains('?') { '&' } else { '?' };
             target_url = format!("{target_url}{sep}api-key={tok}");

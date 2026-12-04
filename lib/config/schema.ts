@@ -8,10 +8,19 @@ import { z } from 'zod';
 import { isPubkey } from '@/lib/pubkey';
 
 export const CONFIG_VERSION = 1;
-export const LANDER_IDS = ['jito', 'nozomi', 'stellium', 'landx', 'bloom', 'astralane', 'glaive', 'fastlanes', 'tpu'] as const;
+export const LANDER_IDS = ['astralane', 'helius_sender', 'jito', 'tpu', 'nozomi', 'stellium', 'landx', 'bloom', 'glaive', 'fastlanes'] as const;
 export type LanderKey = (typeof LANDER_IDS)[number];
 export const LANDER_LABEL: Record<LanderKey, string> = {
-  jito: 'Jito', nozomi: 'Temporal / Nozomi', stellium: 'Stellium', landx: 'LandX', bloom: 'Bloom / BlockRazor', astralane: 'Astralane', glaive: 'Glaive', fastlanes: 'Speed / FastLanes', tpu: 'Direct TPU',
+  astralane: 'Astralane',
+  helius_sender: 'Helius Sender',
+  jito: 'Jito',
+  tpu: 'Direct SWQoS / RPC',
+  nozomi: 'Temporal / Nozomi',
+  stellium: 'Stellium',
+  landx: 'LandX',
+  bloom: 'Bloom / BlockRazor',
+  glaive: 'Glaive',
+  fastlanes: 'Speed / FastLanes',
 };
 
 const LAMPORTS = 1_000_000_000;
@@ -66,28 +75,9 @@ export const WalletsSchema = z.object({
   if (!w.nonce_auto_create && w.nonce_accounts.length === 0) ctx.addIssue({ code: 'custom', path: ['nonce_accounts'], message: 'Add at least one nonce account or enable Auto-create' });
 });
 
-export const LaunchGatesSchema = z.object({
-  max_dev_buy_sol: sol(0.1, 20).default(2.5),
-  max_same_slot_buyers: int(1, 20, ' buyers').default(3),
-  min_organic_buyers: int(1, 50, ' buyers').default(5),
-  min_organic_net_sol: sol(0.1, 100).default(3),
-  max_real_sol: sol(5, 85).default(30),
-  mode_c_min_real_sol: sol(0.5, 30).default(3),
-  mint_loss_cooldown_secs: int(0, 7200, ' s').default(900),
-  allowlisted_creators: z.array(pubkey).max(64).default([]),
-}).default({
-  max_dev_buy_sol: 2.5,
-  max_same_slot_buyers: 3,
-  min_organic_buyers: 5,
-  min_organic_net_sol: 3,
-  max_real_sol: 30,
-  mode_c_min_real_sol: 3,
-  mint_loss_cooldown_secs: 900,
-  allowlisted_creators: [],
-});
-
 export const StrategySchema = z.object({
-  modes: z.object({ kol_backrun: z.boolean(), pumpfun_create_snipe: z.boolean(), creator_buyback: z.boolean().default(false), generic_quote_snipe: z.boolean() }),
+  modes: z.object({ kol_backrun: z.boolean() }),
+  copy_ratio: z.number({ error: 'Enter a number' }).min(0.05, 'At least 0.05x').max(5, 'At most 5x').default(0.7),
   default_buy_sol: sol(0.01, 100),
   min_buy_sol: sol(0.01, 100),
   max_buy_sol: sol(0.01, 100),
@@ -95,12 +85,10 @@ export const StrategySchema = z.object({
   slippage_bps: bps,
   default_kol_margin_sol: sol(0.000_001, 10),
   buy_slot_ttl: slotRange(16),
-  generic_quote_mints: z.array(pubkey).max(64),
-  launch_gates: LaunchGatesSchema,
+  generic_quote_mints: z.array(pubkey).max(64).default([]),
 }).superRefine((s, ctx) => {
   if (s.min_buy_sol > s.max_buy_sol) ctx.addIssue({ code: 'custom', path: ['max_buy_sol'], message: 'Max must be ≥ min' });
   if (s.default_buy_sol < s.min_buy_sol || s.default_buy_sol > s.max_buy_sol) ctx.addIssue({ code: 'custom', path: ['default_buy_sol'], message: 'Default must sit between min and max' });
-  if (s.modes.generic_quote_snipe && s.generic_quote_mints.length === 0) ctx.addIssue({ code: 'custom', path: ['generic_quote_mints'], message: 'Add at least one quote mint for Generic-Quote mode' });
 });
 
 export const ProviderSchema = z.object({
@@ -202,8 +190,8 @@ export const RESTART_REQUIRED = [
 export const needsRestart = (path: string) => RESTART_REQUIRED.some((p) => path === p || path.startsWith(p + '.') || path.startsWith(p + '['));
 
 // ---------- defaults ----------
-const provider = (enabled: boolean, url: string, tip: [number, number], fanout: number): z.infer<typeof ProviderSchema> =>
-  ({ enabled, endpoint_url: url, tip_accounts: [], min_tip_sol: tip[0], max_tip_sol: tip[1], fanout });
+const provider = (enabled: boolean, url: string, tip: [number, number], fanout: number, tip_accounts: string[] = []): z.infer<typeof ProviderSchema> =>
+  ({ enabled, endpoint_url: url, tip_accounts, min_tip_sol: tip[0], max_tip_sol: tip[1], fanout });
 
 export const DEFAULT_CONFIG: BotConfig = {
   version: CONFIG_VERSION,
@@ -221,41 +209,44 @@ export const DEFAULT_CONFIG: BotConfig = {
     wsol_vault_ata: '',
     nonce_accounts: [],
     nonce_auto_create: true,
-    nonce_target_pool_size: 8,
+    nonce_target_pool_size: 5,
     nonce_health_check_secs: 30,
     nonce_min_balance_sol: 0.0015,
     max_hot_wallet_sol: 50,
   },
   strategy: {
-    modes: { kol_backrun: true, pumpfun_create_snipe: false, creator_buyback: false, generic_quote_snipe: false },
-    default_buy_sol: 0.5, min_buy_sol: 0.1, max_buy_sol: 8,
-    max_curve_reserve_sol: 60, slippage_bps: 1200, default_kol_margin_sol: 0.02,
-    buy_slot_ttl: { min: 0, max: 2 },
+    modes: { kol_backrun: true },
+    copy_ratio: 0.7,
+    default_buy_sol: 0.5, min_buy_sol: 0.2, max_buy_sol: 1.01,
+    max_curve_reserve_sol: 85, slippage_bps: 2500, default_kol_margin_sol: 0.02,
+    buy_slot_ttl: { min: 0, max: 1 },
     generic_quote_mints: [],
-    launch_gates: {
-      max_dev_buy_sol: 2.5,
-      max_same_slot_buyers: 3,
-      min_organic_buyers: 5,
-      min_organic_net_sol: 3,
-      max_real_sol: 30,
-      mode_c_min_real_sol: 3,
-      mint_loss_cooldown_secs: 900,
-      allowlisted_creators: [],
-    },
   },
   landers: {
     providers: {
-      jito: provider(false, 'https://mainnet.block-engine.jito.wtf', [0.001, 0.01], 8),
-      nozomi: provider(false, 'https://nozomi.temporal.xyz', [0.001, 0.011], 16),
-      stellium: provider(false, 'https://stellium.example', [0.011, 0.011], 16),
-      landx: provider(false, 'https://landx.example', [0.011, 0.011], 16),
-      bloom: provider(false, 'https://bloom.blockrazor.example', [0.0001, 0.07], 12),
-      astralane: provider(false, 'https://astralane.example', [0.0001, 0.001], 8),
-      glaive: provider(false, 'https://glaive.example', [0.0001, 0.0011], 8),
-      fastlanes: provider(false, 'https://fastlanes.example', [0.0001, 0.0001], 8),
-      tpu: provider(true, 'https://tpu-forwarder.local', [0, 0], 4),
+      astralane: provider(true, 'https://fr.gateway.astralane.io/iris', [0.0011, 0.0011], 1, [
+        'astra9xWY93QyfG6yM8zwsKsRodscjQ2uU2HKNL5prk',
+        'astrazznxsGUhWShqgNtAdfrzP2G83DzcWVJDxwV9bF',
+        'astra4uejePWneqNaJKuFFA8oonqCE1sqF6b45kDMZm',
+      ]),
+      helius_sender: provider(true, 'https://sender.helius-rpc.com/fast', [0.001, 0.001], 1, [
+        '2q5pghRs6arqVjRvT5gfgWfWcHWmw1ZuCzphgd5KfWGJ',
+        '2nyhqdwKcJZR2vcqCyrYsaPVdAnFoJjiksCXJ7hfEYgD',
+        '9bnz4RShgq1hAnLnZbP8kbgBg1kEmcJBYQq3gQbmnSta',
+      ]),
+      jito: provider(true, 'https://mainnet.block-engine.jito.wtf/api/v1/transactions', [0.001, 0.001], 1, [
+        'ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt',
+        '96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5',
+      ]),
+      tpu: provider(true, 'https://tpu-forwarder.local', [0, 0], 1),
+      nozomi: provider(false, 'https://nozomi.temporal.xyz', [0.001, 0.011], 1),
+      stellium: provider(false, 'https://stellium.example', [0.011, 0.011], 1),
+      landx: provider(false, 'https://landx.example', [0.011, 0.011], 1),
+      bloom: provider(false, 'https://bloom.blockrazor.example', [0.0001, 0.07], 1),
+      glaive: provider(false, 'https://glaive.example', [0.0001, 0.0011], 1),
+      fastlanes: provider(false, 'https://fastlanes.example', [0.0001, 0.0001], 1),
     },
-    tx: { version: 'v1', compute_unit_limit: 200_000, loaded_accounts_data_size_limit: 262_144, priority_fee_lamports: 50_000 },
+    tx: { version: 'v0', compute_unit_limit: 100_000, loaded_accounts_data_size_limit: 262_144, priority_fee_lamports: 100_000 },
     max_hourly_burn_sol: 5,
   },
   exits: {
@@ -283,6 +274,44 @@ export const DEFAULT_CONFIG: BotConfig = {
 // ---------- validation helpers ----------
 export type FieldErrors = Record<string, string>;
 export const issuePath = (path: PropertyKey[]) => path.map((p) => (typeof p === 'number' ? `[${p}]` : String(p))).join('.').replace(/\.\[/g, '[');
+
+/** Migrates legacy stored configs to the current E2x1 BotConfig shape (strips removed keys, backfills new defaults). */
+export function normalizeConfig(input: unknown): BotConfig {
+  const src = (input && typeof input === 'object' ? structuredClone(input) : {}) as Record<string, unknown>;
+  const def = structuredClone(DEFAULT_CONFIG);
+  const rawStrategy = (src.strategy && typeof src.strategy === 'object' ? src.strategy : {}) as Record<string, unknown>;
+  const rawModes = (rawStrategy.modes && typeof rawStrategy.modes === 'object' ? rawStrategy.modes : {}) as Record<string, unknown>;
+  const rawLanders = (src.landers && typeof src.landers === 'object' ? src.landers : {}) as Record<string, unknown>;
+  const rawProviders = (rawLanders.providers && typeof rawLanders.providers === 'object' ? rawLanders.providers : {}) as Record<string, unknown>;
+  const providers = Object.fromEntries(
+    LANDER_IDS.map((id) => [
+      id,
+      rawProviders[id] && typeof rawProviders[id] === 'object'
+        ? { ...def.landers.providers[id], ...(rawProviders[id] as object) }
+        : def.landers.providers[id],
+    ]),
+  ) as BotConfig['landers']['providers'];
+
+  return {
+    version: CONFIG_VERSION,
+    network: { ...def.network, ...(src.network && typeof src.network === 'object' ? (src.network as object) : {}) },
+    wallets: { ...def.wallets, ...(src.wallets && typeof src.wallets === 'object' ? (src.wallets as object) : {}) },
+    strategy: {
+      ...def.strategy,
+      ...rawStrategy,
+      modes: { kol_backrun: typeof rawModes.kol_backrun === 'boolean' ? rawModes.kol_backrun : def.strategy.modes.kol_backrun },
+      copy_ratio: typeof rawStrategy.copy_ratio === 'number' ? rawStrategy.copy_ratio : def.strategy.copy_ratio,
+    },
+    landers: {
+      ...def.landers,
+      ...rawLanders,
+      providers,
+      tx: { ...def.landers.tx, ...(rawLanders.tx && typeof rawLanders.tx === 'object' ? (rawLanders.tx as object) : {}) },
+    },
+    exits: { ...def.exits, ...(src.exits && typeof src.exits === 'object' ? (src.exits as object) : {}) },
+    treasury: { ...def.treasury, ...(src.treasury && typeof src.treasury === 'object' ? (src.treasury as object) : {}) },
+  };
+}
 
 export function validateConfig(input: unknown): { ok: true; config: BotConfig } | { ok: false; errors: FieldErrors } {
   const r = BotConfigSchema.safeParse(input);
@@ -320,7 +349,8 @@ export function importConfig(text: string): { ok: true; config: BotConfig; strip
   const stripped: string[] = [];
   const clean = stripSecrets(raw, '', stripped) as Record<string, unknown>;
   delete clean.$schema;
-  const v = validateConfig(clean);
+  const candidate = clean.version === CONFIG_VERSION ? normalizeConfig(clean) : clean;
+  const v = validateConfig(candidate);
   if (!v.ok) return { ok: false, error: `The file has ${Object.keys(v.errors).length} invalid field(s).`, errors: v.errors };
   return { ok: true, config: v.config, stripped };
 }

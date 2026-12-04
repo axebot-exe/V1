@@ -39,17 +39,19 @@ function StatsRow({ label, s }: { label: string; s: TradeStats }) {
 }
 
 export function ObserverView() {
-  const { toast } = useTerminal();
+  const { auth, toast } = useTerminal();
   const [report, setReport] = useState<ObserverReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const fetchReport = useCallback(async () => {
+    if (!auth.signedIn) return;
     setLoading(true);
     setError(null);
     try {
-      const jwt = sessionStorage.getItem('whal.jwt');
+      let jwt: string | null = null;
+      try { jwt = sessionStorage.getItem('whal.jwt'); } catch { /* ignore */ }
       const r = await fetch(`${API_URL}/api/observer/report`, {
         headers: jwt ? { Authorization: `Bearer ${jwt}` } : {},
       });
@@ -61,13 +63,14 @@ export function ObserverView() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [auth.signedIn]);
 
   useEffect(() => {
+    if (!auth.signedIn) return;
     void fetchReport();
     const id = setInterval(() => void fetchReport(), 30_000);
     return () => clearInterval(id);
-  }, [fetchReport]);
+  }, [auth.signedIn, fetchReport]);
 
   const copyPlainText = async () => {
     if (!report) return;
@@ -89,7 +92,7 @@ export function ObserverView() {
     : null;
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5 p-4 md:p-6">
+    <div className="mx-auto max-w-[96rem] space-y-5">
       <PageHeader
         title="Quant Observer Agent"
         sub={
@@ -239,6 +242,9 @@ export function ObserverView() {
                     </tr>
                   </thead>
                   <tbody>
+                    {report.exitAttribution.length === 0 && (
+                      <tr className="border-t border-line/70"><td colSpan={4} className="px-4 py-6 text-center text-muted">No closed trades yet.</td></tr>
+                    )}
                     {report.exitAttribution.map((e) => (
                       <tr key={e.reason} className="border-t border-line/70">
                         <Td className="text-fg">{e.reason}</Td>
@@ -268,6 +274,9 @@ export function ObserverView() {
                     </tr>
                   </thead>
                   <tbody>
+                    {report.kolAudit.length === 0 && (
+                      <tr className="border-t border-line/70"><td colSpan={5} className="px-4 py-6 text-center text-muted">No enabled KOL wallets.</td></tr>
+                    )}
                     {report.kolAudit.map((k) => (
                       <tr key={k.id} className="border-t border-line/70">
                         <Td className="text-fg">

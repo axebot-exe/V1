@@ -222,6 +222,7 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
 
   // Rule 0: Unfunded / critically low hot wallet (0.000 SOL must still fire CRITICAL 10/10!)
   if (walletSol <= 0.05) {
+    const minRequiredSol = Math.max(1.0, defaultBuySol + 0.06);
     findings.push({
       id: 'hot_wallet_unfunded',
       severity: 'critical',
@@ -229,7 +230,7 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
       impactScore: 10,
       title: `Hot wallet balance is ${walletSol.toFixed(3)} SOL — InsufficientFunds for live execution`,
       evidence: `Live buys require >= ${(defaultBuySol + 0.06).toFixed(2)} SOL (trade size + SWQoS tips + ATA rent reserve), but hot wallet currently holds ${walletSol.toFixed(3)} SOL.`,
-      action: 'Fund the hot wallet with >= 1.0 SOL before switching from SHADOW to RUNNING.',
+      action: `Fund the hot wallet with >= ${minRequiredSol.toFixed(2)} SOL before switching from SHADOW to RUNNING.`,
     });
   }
 
@@ -272,7 +273,7 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
 
   // Rule 3: Live vs Paper Expectancy gap on Launches (Launch-only EV)
   const launchEv = paperRecent100.launchTrades > 0 ? +(paperRecent100.launchNetSol / paperRecent100.launchTrades).toFixed(5) : 0;
-  if (cfg.strategy.modes.pumpfun_create_snipe && paperRecent100.launchTrades >= 20 && launchEv < (buyTipSol + sellTipSol)) {
+  if (false && paperRecent100.launchTrades >= 20 && launchEv < (buyTipSol + sellTipSol)) {
     findings.push({
       id: 'launch_ev_thin',
       severity: 'warn',

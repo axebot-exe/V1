@@ -61,7 +61,7 @@ interface Ctx {
   toast: (text: string, tone?: Toast['tone']) => void;
   dismiss: (id: number) => void;
   simulateDrop: () => void;
-  auth: { required: boolean; signedIn: boolean; login: (operatorToken: string) => Promise<void>; logout: () => Promise<void> };
+  auth: { ready: boolean; required: boolean; signedIn: boolean; login: (operatorToken: string) => Promise<void>; logout: () => Promise<void> };
 }
 const TerminalCtx = createContext<Ctx | null>(null);
 
@@ -142,7 +142,8 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
       if (!alive) return;
       ws = new WebSocket(API_URL.replace(/^http/, 'ws') + '/ws/telemetry');
       ws.onopen = () => {
-        ws?.send(JSON.stringify({ type: 'auth', token }));
+        if (!alive || ws?.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify({ type: 'auth', token }));
         clearInterval(pingTimer);
         // Client-side JSON keepalive every 25s so Railway's edge proxy never drops idle sockets
         pingTimer = setInterval(() => {
@@ -150,7 +151,8 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
         }, 25_000);
       };
       ws.onmessage = (m) => {
-        const e = JSON.parse(String(m.data)) as TelemetryEvent | WsServerControl;
+        let e: TelemetryEvent | WsServerControl;
+        try { e = JSON.parse(String(m.data)) as TelemetryEvent | WsServerControl; } catch { return; }
         if (e.type === 'ready') { retry = 0; clearTimeout(bannerTimer); return; }
         if (e.type === 'error' || e.type === 'pong') return;
         // Throttle routine slot_tick UI updates to 1/sec (trades, signals & prices remain 0ms instant)
@@ -219,7 +221,7 @@ export function TerminalProvider({ children }: { children: ReactNode }) {
   }, [api, saveToken]);
 
   const simulateDrop = useCallback(() => sock.current?.drop(), []);
-  const auth = useMemo(() => ({ required: tokenLoaded && !token, signedIn: !!token, login, logout }), [tokenLoaded, token, login, logout]);
+  const auth = useMemo(() => ({ ready: tokenLoaded, required: tokenLoaded && !token, signedIn: !!token, login, logout }), [tokenLoaded, token, login, logout]);
 
   const value = useMemo(() => ({ state, send, toasts, toast, dismiss, simulateDrop, auth }), [state, send, toasts, toast, dismiss, simulateDrop, auth]);
   return <TerminalCtx.Provider value={value}>{children}</TerminalCtx.Provider>;

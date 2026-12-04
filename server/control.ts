@@ -1,7 +1,7 @@
 // Control-plane domain logic: owns config versions, KOL rules, history and audit; relays to the engine.
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
-import { DEFAULT_CONFIG, LANDER_LABEL, diffConfig, validateConfig, type BotConfig, type FieldErrors } from '../lib/config/schema';
+import { DEFAULT_CONFIG, LANDER_LABEL, diffConfig, normalizeConfig, validateConfig, type BotConfig, type FieldErrors } from '../lib/config/schema';
 import { DEFAULT_KOLS } from '../lib/config/seed-kols';
 import { isPubkey } from '../lib/pubkey';
 import { SELL_PCTS, type EngineSource, type SellPct, type StateSnapshot, type TelemetryEvent } from '../lib/telemetry';
@@ -72,17 +72,12 @@ export class ControlPlane extends EventEmitter {
       db.insertConfig(1, seed?.config ?? structuredClone(DEFAULT_CONFIG), 'bootstrap', []);
       latest = db.latestConfig()!;
     }
-    if (typeof latest.config.strategy?.modes?.creator_buyback !== 'boolean') {
-      latest.config.strategy.modes.creator_buyback = false;
-    }
-    latest.config.strategy.launch_gates = {
-      ...DEFAULT_CONFIG.strategy.launch_gates,
-      ...(latest.config.strategy.launch_gates ?? {}),
-    };
-    latest.config.exits.fail_fast_sl_pct ??= DEFAULT_CONFIG.exits.fail_fast_sl_pct;
-    latest.config.exits.time_stop_secs ??= DEFAULT_CONFIG.exits.time_stop_secs;
-    latest.config.exits.twap_drip_pct ??= DEFAULT_CONFIG.exits.twap_drip_pct;
-    this.cfg = { version: latest.version, config: latest.config, updatedAt: latest.createdAt };
+
+
+
+
+
+    this.cfg = { version: latest.version, config: normalizeConfig(latest.config), updatedAt: latest.createdAt };
     db.clearPendingRestart();
     if (db.listKols().length === 0) {
       const initialKols = seed?.kols.length ? seed.kols : DEFAULT_KOLS;

@@ -1,4 +1,5 @@
-//! Lock-free balance cache (`DashMap<PubkeyBytes, u64>`) and KOL watchlist registry.
+//! Lock-free balance cache (`DashMap<PubkeyBytes, u64>`), live Pump.fun `CurveCache`,
+//! and KOL watchlist registry.
 
 use std::sync::Arc;
 use dashmap::DashMap;
@@ -51,6 +52,92 @@ impl BalanceCache {
     }
 }
 
+/// Live Pump.fun bonding-curve reserve snapshot updated by Yellowstone Geyser at `PROCESSED` commitment.
+#[derive(Debug, Clone, Copy)]
+pub struct BondingCurveReserves {
+    pub virtual_token_reserves: u64,
+    pub virtual_sol_reserves: u64,
+    pub complete: bool,
+    pub slot: u64,
+}
+
+/// Lock-free Pump.fun bonding-curve reserve cache (`DashMap<pool_pda, BondingCurveReserves>`)
+/// used to compute real 20%–38% slippage-buffered `min_tokens_out` even on opaque router-wrapped buys.
+#[derive(Clone, Default)]
+pub struct CurveCache {
+    curves: Arc<DashMap<PubkeyBytes, BondingCurveReserves>>,
+}
+
+impl CurveCache {
+    pub fn new() -> Self {
+        Self {
+            curves: Arc::new(DashMap::new()),
+        }
+    }
+
+    pub fn set(&self, pool_pda: PubkeyBytes, reserves: BondingCurveReserves) {
+        if self.curves.len() > 25_000 {
+            let evict: Vec<PubkeyBytes> = self.curves.iter().take(2_500).map(|e| *e.key()).collect();
+            for k in evict {
+                self.curves.remove(&k);
+            }
+        }
+        self.curves.insert(pool_pda, reserves);
+    }
+
+    #[inline]
+    pub fn get(&self, pool_pda: &PubkeyBytes) -> Option<BondingCurveReserves> {
+        self.curves.get(pool_pda).map(|v| *v)
+    }
+
+    /// Parses raw Pump.fun BondingCurve account bytes (`disc = 17b7f83760d8ac60`) and caches reserves.
+    #[inline]
+    pub fn update_from_pumpfun_data(&self, pool_pda: PubkeyBytes, data: &[u8], slot: u64) -> bool {
+        const CURVE_DISC: [u8; 8] = [0x17, 0xb7, 0xf8, 0x37, 0x60, 0xd8, 0xac, 0x60];
+        if data.len() < 49 || data[0..8] != CURVE_DISC {
+            return false;
+        }
+        let v_tok = u64::from_le_bytes(data[8..16].try_into().unwrap_or([0; 8]));
+        let v_sol = u64::from_le_bytes(data[16..24].try_into().unwrap_or([0; 8]));
+        let complete = data[48] == 1;
+        if v_tok == 0 || v_sol == 0 {
+            return false;
+        }
+        self.set(
+            pool_pda,
+            BondingCurveReserves {
+                virtual_token_reserves: v_tok,
+                virtual_sol_reserves: v_sol,
+                complete,
+                slot,
+            },
+        );
+        true
+    }
+
+    /// Quotes `min_tokens_out` for `buy_exact_sol_in(sol_in_lamports)` using Pump.fun's exact
+    /// constant-product `x * y = k` curve (1% fee) with `slippage_bps` buffer (e.g. 2500 = 25%).
+    #[inline]
+    pub fn quote_buy_exact_sol_in(
+        &self,
+        pool_pda: &PubkeyBytes,
+        sol_in_lamports: u64,
+        slippage_bps: u64,
+    ) -> Option<u64> {
+        let c = self.get(pool_pda)?;
+        if c.complete || c.virtual_token_reserves == 0 || c.virtual_sol_reserves == 0 || sol_in_lamports == 0 {
+            return None;
+        }
+        let net_sol = (sol_in_lamports as u128 * 99) / 100;
+        let v_sol = c.virtual_sol_reserves as u128;
+        let v_tok = c.virtual_token_reserves as u128;
+        let expected_tokens = (v_tok.saturating_mul(net_sol)) / (v_sol.saturating_add(net_sol)).max(1);
+        let slip = slippage_bps.clamp(500, 5000) as u128;
+        let min_out = (expected_tokens.saturating_mul(10_000 - slip)) / 10_000;
+        Some((min_out as u64).max(1))
+    }
+}
+
 /// Lock-free active KOL watchlist keyed by KOL signer wallet pubkey for O(1) shred-time lookup.
 #[derive(Clone, Default)]
 pub struct WatchlistCache {
@@ -99,7 +186,6 @@ impl WatchlistCache {
             .map(|r| r.clone())
     }
 
-    /// All accounts (KOL wallets + optional SPL quote accounts) that Geyser should subscribe to.
     pub fn watched_accounts(&self) -> Vec<PubkeyBytes> {
         let mut out = Vec::with_capacity(self.by_wallet.len() * 2);
         for entry in self.by_wallet.iter() {
@@ -115,7 +201,6 @@ impl WatchlistCache {
         out
     }
 
-    /// Loads the active KOL watchlist from Step 3's `GET /api/kols` REST endpoint.
     pub async fn sync_from_control_plane(
         &self,
         api_base_url: &str,

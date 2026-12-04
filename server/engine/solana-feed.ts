@@ -529,7 +529,7 @@ export class SolanaLiveFeed {
         const cfg = this.cp.configState().config;
         const known = this.knownLaunchCreators.get(msg.mint);
         if (
-          cfg.strategy.modes.creator_buyback &&
+          Boolean(false) &&
           known &&
           known.creator === msg.traderPublicKey &&
           Date.now() - known.createdAt >= 2_500 &&
@@ -576,7 +576,7 @@ export class SolanaLiveFeed {
         if (
           this.cp.engineStatus === 'SHADOW' &&
           !this.rustDrivesPaper &&
-          this.cp.configState().config.strategy.modes.creator_buyback &&
+          Boolean(false) &&
           !this.watchedKolKeys.has(msg.traderPublicKey) &&
           !this.subscribedPaperCreators.includes(msg.traderPublicKey)
         ) {
@@ -898,7 +898,7 @@ export class SolanaLiveFeed {
     }
     if (
       (this.cp.engineStatus === 'SHADOW' || this.cp.engineStatus === 'RUNNING') &&
-      cfg.strategy.modes.pumpfun_create_snipe &&
+      Boolean(false) &&
       isFreshForAutoBuy &&
       notDuplicateClone &&
       creatorClean &&

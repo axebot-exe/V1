@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Bell, ChevronDown, Copy, Download, Eye, OctagonX, Pause, Play, Plus, Power, Search, Settings, Users, Wallet, Zap } from '@/components/icons';
 import { Button, Dot, Modal, Skeleton, cx } from '@/components/ui';
@@ -19,17 +19,18 @@ const ENGINE: Record<EngineStatus, { label: string; dot: 'ok' | 'warn' | 'info' 
 };
 
 function SolanaLogo() {
+  const gradId = useId();
   return (
     <svg viewBox="0 0 397.7 311.7" className="size-4 shrink-0" aria-hidden>
       <defs>
-        <linearGradient id="sol-grad" x1="360.88" y1="351.46" x2="141.21" y2="-69.29" gradientUnits="userSpaceOnUse">
+        <linearGradient id={gradId} x1="360.88" y1="351.46" x2="141.21" y2="-69.29" gradientUnits="userSpaceOnUse">
           <stop offset="0" stopColor="#00FFA3" />
           <stop offset="1" stopColor="#DC1FFF" />
         </linearGradient>
       </defs>
-      <path fill="url(#sol-grad)" d="M64.6 237.9c2.4-2.4 5.7-3.8 9.2-3.8h317.4c5.8 0 8.7 7 4.6 11.1l-62.7 62.7c-2.4 2.4-5.7 3.8-9.2 3.8H6.5c-5.8 0-8.7-7-4.6-11.1l62.7-62.7z" />
-      <path fill="url(#sol-grad)" d="M64.6 3.8C67.1 1.4 70.4 0 73.8 0h317.4c5.8 0 8.7 7 4.6 11.1l-62.7 62.7c-2.4 2.4-5.7 3.8-9.2 3.8H6.5c-5.8 0-8.7-7-4.6-11.1L64.6 3.8z" />
-      <path fill="url(#sol-grad)" d="M333.1 120.1c-2.4-2.4-5.7-3.8-9.2-3.8H6.5c-5.8 0-8.7 7-4.6 11.1l62.7 62.7c2.4 2.4 5.7 3.8 9.2 3.8h317.4c5.8 0 8.7-7 4.6-11.1l-62.7-62.7z" />
+      <path fill={`url(#${gradId})`} d="M64.6 237.9c2.4-2.4 5.7-3.8 9.2-3.8h317.4c5.8 0 8.7 7 4.6 11.1l-62.7 62.7c-2.4 2.4-5.7 3.8-9.2 3.8H6.5c-5.8 0-8.7-7-4.6-11.1l62.7-62.7z" />
+      <path fill={`url(#${gradId})`} d="M64.6 3.8C67.1 1.4 70.4 0 73.8 0h317.4c5.8 0 8.7 7 4.6 11.1l-62.7 62.7c-2.4 2.4-5.7 3.8-9.2 3.8H6.5c-5.8 0-8.7-7-4.6-11.1L64.6 3.8z" />
+      <path fill={`url(#${gradId})`} d="M333.1 120.1c-2.4-2.4-5.7-3.8-9.2-3.8H6.5c-5.8 0-8.7 7-4.6 11.1l62.7 62.7c2.4 2.4 5.7 3.8 9.2 3.8h317.4c5.8 0 8.7-7 4.6-11.1l-62.7-62.7z" />
     </svg>
   );
 }
@@ -66,10 +67,10 @@ export function EngineRailButton() {
         aria-label={`Engine: ${e.label}`}
         disabled={busy || state.connection !== 'open' || !engineOnline}
         onClick={() => (st === 'KILLED' ? setRearm(true) : setOpen((o) => !o))}
-        className={cx('glass-pill group relative grid size-11 place-items-center rounded-xl disabled:cursor-not-allowed disabled:opacity-50', e.tone)}
+        className={cx('group relative grid size-11 place-items-center rounded-xl border border-line bg-card transition-colors hover:border-line2 hover:bg-raised disabled:cursor-not-allowed disabled:opacity-50', e.tone)}
       >
-        <Icon className="size-[1.15rem]" aria-hidden />
-        <span className="absolute right-2 top-2"><Dot tone={e.dot} /></span>
+        <Icon className="size-5" aria-hidden />
+        <span className="absolute right-1.5 top-1.5 rounded-full ring-2 ring-card"><Dot tone={e.dot} /></span>
         <span className="pointer-events-none absolute left-13 z-50 whitespace-nowrap rounded-lg border border-line2 bg-raised px-2 py-1 text-xs text-fg opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
           Engine: {e.label}{!engineOnline ? ' (offline)' : ''}
         </span>
@@ -124,9 +125,9 @@ export function KillSwitchRailButton() {
         disabled={killed || state.connection !== 'open' || !engineOnline}
         onClick={() => setOpen(true)}
         aria-label="Emergency kill switch"
-        className="glass-pill-danger group relative grid size-11 place-items-center rounded-xl text-rose-300 disabled:cursor-not-allowed disabled:opacity-45"
+        className={cx('group relative grid size-11 place-items-center rounded-xl border transition-colors disabled:cursor-not-allowed disabled:opacity-45', killed ? 'border-rose-400/40 bg-rose-500/15 text-rose-300' : 'border-transparent text-muted hover:border-rose-400/30 hover:bg-rose-500/10 hover:text-rose-300')}
       >
-        <OctagonX className="size-[1.15rem]" aria-hidden />
+        <OctagonX className="size-5" aria-hidden />
         <span className="pointer-events-none absolute left-13 z-50 whitespace-nowrap rounded-lg border border-line2 bg-raised px-2 py-1 text-xs text-fg opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
           {killed ? 'Killed' : engineOnline ? 'Kill switch (Shift+K)' : 'Kill switch (engine offline)'}
         </span>
@@ -403,7 +404,7 @@ const QUICK_LINKS: { href: string; label: string; keywords: string }[] = [
   { href: '/settings#wallets', label: 'Settings · Wallets & Nonce Pool', keywords: 'settings wallets hot key nonce pool' },
   { href: '/settings#strategy', label: 'Settings · Strategy & Buy Guards', keywords: 'settings strategy buy guards slippage curve' },
   { href: '/settings#landers', label: 'Settings · Multi-Lander & Fees', keywords: 'settings landers fees tips jito nozomi astralane' },
-  { href: '/settings#exits', label: 'Settings · Exit Ladder & Risk', keywords: 'settings exits stop loss take profit trailing' },
+  { href: '/settings#exits', label: 'Settings · Mirror Exits', keywords: 'settings exits mirror sell close account ttl' },
   { href: '/settings#treasury', label: 'Settings · Treasury Auto-Sweep', keywords: 'settings treasury auto sweep clip threshold' },
 ];
 
@@ -455,17 +456,6 @@ function GlobalSearch() {
   );
 }
 
-const SOURCE: Record<string, { label: string; tone: string; title: string }> = {
-  bridge: { label: 'LIVE ENGINE', tone: 'text-emerald-400', title: 'Connected to the trading engine.' },
-  disconnected: { label: 'ENGINE OFFLINE', tone: 'text-rose-400', title: 'Control plane is live; waiting for the Rust engine to connect.' },
-};
-function SourceBadge() {
-  const { state } = useTerminal();
-  if (state.engineSource === 'bridge') return null;
-  const s = SOURCE[state.engineSource ?? 'disconnected'] ?? SOURCE.disconnected;
-  return <span title={s.title} className={cx('hidden text-[0.72rem] font-semibold tracking-wide sm:inline-flex', s.tone)}>{s.label}</span>;
-}
-
 function AccountMenu() {
   const { auth } = useTerminal();
   const { open, setOpen, ref } = usePopover();
@@ -489,7 +479,7 @@ export function TopBar() {
       <div className="flex h-16 items-center gap-3 px-3 md:gap-4 md:px-7">
         <Link href="/" className="flex shrink-0 items-center gap-2 text-[1.05rem]" aria-label="Whal Bot home">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/logo.png" alt="" className="size-8 rounded-lg md:hidden" />
+          <img src="/Banner.png" alt="Axe Bot" className="size-8 rounded-lg bg-white object-contain p-0.5 md:hidden" />
           <span className="hidden md:inline"><b className="font-bold">Whal</b> <span className="text-fg2">Bot</span></span>
         </Link>
         <GlobalSearch />
@@ -531,7 +521,6 @@ export function BottomBar() {
         </>}
       </div>
       <Link href="/diagnostics" className="flex shrink-0 items-center gap-3 hover:opacity-85" title="Open system diagnostics">
-        <SourceBadge />
         <span className={item}>
           <Dot tone={conn === 'open' ? 'ok' : conn === 'connecting' ? 'warn' : 'bad'} />
           {conn === 'open' ? 'Connected' : conn === 'connecting' ? 'Connecting…' : 'Reconnecting…'}

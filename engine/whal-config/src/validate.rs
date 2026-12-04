@@ -76,6 +76,7 @@ pub fn validate(c: &BotConfig) -> Result<(), Vec<FieldError>> {
 
     // strategy
     let s = &c.strategy;
+    v.range_f("strategy.copy_ratio", s.copy_ratio, 0.05, 5.0, "x");
     v.range_f("strategy.default_buy_sol", s.default_buy_sol, 0.01, 100.0, " SOL");
     v.range_f("strategy.min_buy_sol", s.min_buy_sol, 0.01, 100.0, " SOL");
     v.range_f("strategy.max_buy_sol", s.max_buy_sol, 0.01, 100.0, " SOL");
@@ -86,7 +87,6 @@ pub fn validate(c: &BotConfig) -> Result<(), Vec<FieldError>> {
     v.range_f("strategy.default_kol_margin_sol", s.default_kol_margin_sol, 0.000_001, 10.0, " SOL");
     v.slot_range("strategy.buy_slot_ttl", s.buy_slot_ttl, 16);
     for (i, m) in s.generic_quote_mints.iter().enumerate() { v.pubkey(&format!("strategy.generic_quote_mints[{i}]"), m); }
-    if s.modes.generic_quote_snipe && s.generic_quote_mints.is_empty() { v.err("strategy.generic_quote_mints", "Add at least one quote mint for Generic-Quote mode"); }
 
     // landers
     let l = &c.landers;

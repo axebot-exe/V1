@@ -1,4 +1,6 @@
 //! Core domain types for ShredStream/Geyser ingestion and the Opportunity Bus.
+//!
+//! Pure 0-slot / 1-slot Pump.fun bonding-curve copy-trading architecture (`E2x1` spec).
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -14,7 +16,8 @@ pub const WSOL_MINT: PubkeyBytes = [
     0x98, 0xa0, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x01,
 ];
 
-/// Supported DEX venues matching the Step 3 control-plane wire contract.
+/// Supported DEX venue (Pump.fun bonding-curve exclusive on execution path;
+/// extra variants kept only for wire/UI telemetry compatibility).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Venue {
     #[serde(rename = "Pump.fun")]
@@ -31,15 +34,10 @@ pub enum Venue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum StrategyId {
-    KolBackrun = 1,
-    PumpFunCreateV2Snipe = 2,
-    LaunchLabInitSnipe = 3,
-    GenericQuoteSnipe = 4,
+    KolCopyTrade = 1,
 }
 
-/// Deterministic 32-byte deduplication key shared with On-Chain Program #1 (`whal-dedupe`).
-///
-/// `opportunity_key = sha256(mint || trigger_slot_le || strategy_id_u8)`
+/// Deterministic 32-byte opportunity key: `sha256(mint || trigger_slot_le || strategy_id_u8)`.
 #[inline]
 pub fn compute_opportunity_key(
     mint: &PubkeyBytes,
@@ -56,7 +54,7 @@ pub fn compute_opportunity_key(
     out
 }
 
-/// Active KOL watchlist entry synced from the Step 3 `/api/kols` control plane.
+/// Active watchlist trader rule synced from the control plane `/api/kols`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KolRule {
     pub id: String,
@@ -65,80 +63,54 @@ pub struct KolRule {
     /// Optional SPL/Token-2022 quote token account tracked in `BalanceCache` when quote != SOL.
     pub quote_token_account: Option<PubkeyBytes>,
     pub is_spl_quote: bool,
-    /// Pre-configured drop margin in lamports (or raw quote token base units).
     pub margin_lamports: u64,
+    /// Fallback buy size if copied tx spend cannot be decoded.
     pub buy_size_lamports: u64,
     pub max_curve_reserve_lamports: u64,
     pub enabled: bool,
 }
 
-/// Configurable filters for 0-block launch detection (Pump.fun CreateV2 / LaunchLab Initialize).
+/// Proportional copy-trading sizing & slippage configuration (`E2x1` spec).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LaunchFilterConfig {
-    pub enabled: bool,
-    pub min_dev_buy_lamports: u64,
-    pub max_dev_buy_lamports: u64,
-    /// Empty means any quote mint is allowed; otherwise the launch quote mint must be listed.
-    pub allowed_quote_mints: Vec<PubkeyBytes>,
-    /// Optional case-insensitive symbol/name substring denylist (e.g. spam filters).
-    pub blocked_keywords: Vec<String>,
-    /// Require non-empty metadata URI.
-    pub require_metadata_uri: bool,
-    /// Bot own buy size in lamports when sniping a 0-block launch (hot-reloaded from strategy.default_buy_sol).
+pub struct CopyTradeConfig {
+    /// Fraction of the copied wallet's SOL spend to mirror (default `0.70`, matching ~70%–77% observed).
+    pub copy_ratio: f64,
+    /// Floor buy size in lamports (default `0.20 SOL`).
+    pub min_buy_lamports: u64,
+    /// Ceiling buy size in lamports (default `1.01 SOL`).
+    pub max_buy_lamports: u64,
+    /// Fallback buy size when copied wallet spend cannot be extracted from opaque router data.
     pub default_buy_lamports: u64,
-    /// Mode C: 0-block Creator / Fee-Sweeper Buyback backrun engine (Fhbh1D HSPg7t8t pattern).
-    #[serde(default = "default_true")]
-    pub creator_buyback_enabled: bool,
-    /// Track B Gate 2: reject launches with >= max_same_slot_buyers in create_slot/+1.
-    #[serde(default = "default_max_same_slot_buyers")]
-    pub max_same_slot_buyers: usize,
-    /// Track B Gate 5: min unique post-bundle organic buyers required before firing.
-    #[serde(default = "default_min_organic_buyers")]
-    pub min_organic_buyers: usize,
-    /// Track B Gate 5: min net organic SOL inflow (lamports) required within 10s.
-    #[serde(default = "default_min_organic_net_lamports")]
-    pub min_organic_net_lamports: i64,
-    /// Track B Gate 5: max estimated real SOL reserves (lamports) at trigger time.
-    #[serde(default = "default_max_real_sol_lamports")]
-    pub max_real_sol_lamports: u64,
-    /// Track A2: allowlisted creator pubkeys synced from Settings UI (bypass Track B -> true Slot +0).
-    #[serde(default)]
-    pub allowlisted_creators: Vec<PubkeyBytes>,
+    /// Pump.fun `buy_exact_sol_in` slippage buffer in bps (default `2500` = 25%, within 20.4%–38.3% observed).
+    pub slippage_bps: u64,
 }
 
-fn default_max_same_slot_buyers() -> usize { 3 }
-fn default_min_organic_buyers() -> usize { 5 }
-fn default_min_organic_net_lamports() -> i64 { 3_000_000_000 }
-fn default_max_real_sol_lamports() -> u64 { 30_000_000_000 }
-
-fn default_true() -> bool {
-    true
-}
-
-impl Default for LaunchFilterConfig {
+impl Default for CopyTradeConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
-            min_dev_buy_lamports: 500_000_000,      // 0.50 SOL safe floor (prevents micro-rug spam)
-            max_dev_buy_lamports: 2_500_000_000,    // 2.50 SOL cap (rejects heavy dev-bundled traps)
-            allowed_quote_mints: Vec::new(),
-            blocked_keywords: vec![
-                "test".into(),
-                "rug".into(),
-                "scam".into(),
-                "airdrop".into(),
-                "claim".into(),
-                "presale".into(),
-            ],
-            require_metadata_uri: true,
-            default_buy_lamports: 50_000_000,       // 0.05 SOL safe default until config.apply syncs
-            creator_buyback_enabled: true,
-            max_same_slot_buyers: 3,
-            min_organic_buyers: 5,
-            min_organic_net_lamports: 3_000_000_000,
-            max_real_sol_lamports: 30_000_000_000,
-            allowlisted_creators: Vec::new(),
+            copy_ratio: 0.70,
+            min_buy_lamports: 200_000_000,     // 0.20 SOL
+            max_buy_lamports: 1_010_000_000,   // 1.01 SOL
+            default_buy_lamports: 500_000_000, // 0.50 SOL
+            slippage_bps: 2500,                // 25% slippage buffer
         }
+    }
+}
+
+impl CopyTradeConfig {
+    /// Computes proportional copy-trade SOL spend clamped to `[min_buy_lamports, max_buy_lamports]`.
+    #[inline]
+    pub fn size_for_spend(&self, copied_spend_lamports: u64, fallback_lamports: u64) -> u64 {
+        let raw = if copied_spend_lamports > 0 {
+            ((copied_spend_lamports as f64) * self.copy_ratio.clamp(0.05, 5.0)).round() as u64
+        } else if fallback_lamports > 0 {
+            fallback_lamports
+        } else {
+            self.default_buy_lamports
+        };
+        let lo = self.min_buy_lamports.max(10_000_000);
+        let hi = self.max_buy_lamports.max(lo);
+        raw.clamp(lo, hi)
     }
 }
 
@@ -160,28 +132,17 @@ pub struct DecodedTx {
     pub instructions: Vec<DecodedInstruction>,
 }
 
-/// Details specific to either a KOL copy-trade buy or a 0-block token launch.
+/// Watchlist copy-trade buy signal details.
 #[derive(Debug, Clone)]
 pub enum TriggerKind {
     KolBuy {
         kol_id: String,
         kol_wallet: PubkeyBytes,
-        watched_balance_account: PubkeyBytes,
-        is_spl_quote: bool,
-        pre_balance: u64,
-        /// `pre_balance.saturating_sub(kol.margin_lamports)` passed directly to `whal-router`.
-        balance_threshold: u64,
         estimated_kol_spend: u64,
+        /// Proportional/clamped SOL spend for our `buy_exact_sol_in`.
         buy_size_lamports: u64,
-        max_curve_reserve_lamports: u64,
-    },
-    ZeroBlockLaunch {
-        creator: PubkeyBytes,
-        dev_buy_lamports: u64,
-        initial_dev_buy_lamports: u64,
-        name: String,
-        symbol: String,
-        uri: String,
+        /// Optional observed token output from the copied tx (used to compute slippage-buffered `min_tokens_out`).
+        copied_tokens_out: u64,
     },
 }
 
@@ -196,7 +157,7 @@ pub struct TriggerEvent {
     pub mint: PubkeyBytes,
     pub quote_mint: PubkeyBytes,
     pub pool_pda: PubkeyBytes,
-    /// Full DEX instruction account metas captured directly from the triggering KOL/Dev transaction.
+    /// Full Pump.fun instruction account metas captured directly from the copied trader's tx.
     pub dex_accounts: Vec<PubkeyBytes>,
     pub kind: TriggerKind,
 }

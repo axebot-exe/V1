@@ -56,18 +56,20 @@ pub struct Wallets {
 #[serde(deny_unknown_fields)]
 pub struct Modes {
     pub kol_backrun: bool,
-    pub pumpfun_create_snipe: bool,
-    pub generic_quote_snipe: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SlotRange { pub min: u32, pub max: u32 }
 
+fn default_copy_ratio() -> f64 { 0.70 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Strategy {
     pub modes: Modes,
+    #[serde(default = "default_copy_ratio")]
+    pub copy_ratio: f64,
     pub default_buy_sol: f64,
     pub min_buy_sol: f64,
     pub max_buy_sol: f64,
@@ -75,22 +77,24 @@ pub struct Strategy {
     pub slippage_bps: u32,
     pub default_kol_margin_sol: f64,
     pub buy_slot_ttl: SlotRange,
+    #[serde(default)]
     pub generic_quote_mints: Vec<Pubkey>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LanderId { Jito, Nozomi, Stellium, Landx, Bloom, Astralane, Glaive, Fastlanes, Tpu }
+pub enum LanderId { Jito, HeliusSender, Nozomi, Stellium, Landx, Bloom, Astralane, Glaive, Fastlanes, Tpu }
 
 impl LanderId {
-    pub const ALL: [LanderId; 9] = [
-        Self::Jito, Self::Nozomi, Self::Stellium, Self::Landx, Self::Bloom,
+    pub const ALL: [LanderId; 10] = [
+        Self::Jito, Self::HeliusSender, Self::Nozomi, Self::Stellium, Self::Landx, Self::Bloom,
         Self::Astralane, Self::Glaive, Self::Fastlanes, Self::Tpu,
     ];
     pub fn key(self) -> &'static str {
         match self {
-            Self::Jito => "jito", Self::Nozomi => "nozomi", Self::Stellium => "stellium", Self::Landx => "landx",
-            Self::Bloom => "bloom", Self::Astralane => "astralane", Self::Glaive => "glaive",
+            Self::Jito => "jito", Self::HeliusSender => "helius_sender", Self::Nozomi => "nozomi",
+            Self::Stellium => "stellium", Self::Landx => "landx", Self::Bloom => "bloom",
+            Self::Astralane => "astralane", Self::Glaive => "glaive",
             Self::Fastlanes => "fastlanes", Self::Tpu => "tpu",
         }
     }

@@ -47,7 +47,7 @@ impl TelemetryEmitter {
             let mut backoff_ms = 500u64;
             loop {
                 match Self::connect_and_pump(&bridge_ws_url, &bridge_token, &mut rx).await {
-                    Ok(()) => break, // channel closed
+                    Ok(()) => break,
                     Err(e) => {
                         warn!(error = %e, backoff_ms, "Telemetry bridge disconnected; reconnecting");
                         tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -104,12 +104,8 @@ impl TelemetryEmitter {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let (kol_id, symbol) = match &ev.kind {
-            TriggerKind::KolBuy { kol_id, .. } => (Some(kol_id.clone()), "TOKEN".to_string()),
-            TriggerKind::ZeroBlockLaunch { symbol, .. } => (
-                None,
-                if symbol.is_empty() { "LAUNCH".to_string() } else { symbol.clone() },
-            ),
+        let kol_id = match &ev.kind {
+            TriggerKind::KolBuy { kol_id, .. } => Some(kol_id.clone()),
         };
         let payload = KolShredDetectedPayload {
             kind: "kol_shred_detected",
@@ -117,7 +113,7 @@ impl TelemetryEmitter {
             slot: ev.trigger_slot,
             kol_id,
             mint: pubkey_to_bs58(&ev.mint),
-            symbol,
+            symbol: "TOKEN".to_string(),
             venue: ev.venue,
         };
         let _ = self.tx.try_send(payload);

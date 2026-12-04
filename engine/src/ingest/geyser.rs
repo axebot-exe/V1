@@ -1,12 +1,16 @@
-//! Fallback / State Sync feed: Yellowstone Geyser gRPC account & slot subscriber.
+//! State Sync feed: Yellowstone Geyser gRPC account & slot subscriber.
 //!
-//! Continuously tracks live native SOL lamports and SPL/Token-2022 token balances for every
-//! watched KOL wallet and token account inside the lock-free `BalanceCache` (`DashMap<PubkeyBytes, u64>`),
-//! plus live Solana mainnet slot progression.
+//! Continuously tracks at `PROCESSED` commitment:
+//! 1. Our hot wallet's ephemeral Token-2022 / SPL token accounts (`memcmp` owner at offset 32)
+//!    -> pushes exact raw token balance straight into `BalanceCache` & `ExitEngine` in <10ms
+//!    for true 1-slot (~400ms) mirror exits without HTTP RPC polling.
+//! 2. Pump.fun bonding-curve accounts (`6EF8rrecth...`) -> populates `CurveCache` in real time
+//!    for accurate 20%–38% slippage-buffered `min_tokens_out` on router-wrapped buys.
+//! 3. Watched KOL accounts & live mainnet slot progression.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use prost::Message as ProstMessage;
@@ -15,9 +19,11 @@ use tonic::codec::ProstCodec;
 use tonic::metadata::MetadataValue;
 use tracing::{info, warn};
 
-use super::state::{BalanceCache, WatchlistCache};
+use super::detector::PUMPFUN_PROGRAM_ID;
+use super::state::{BalanceCache, CurveCache, WatchlistCache};
 use super::types::{pubkey_to_bs58, PubkeyBytes};
-use crate::executor::builder::{SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID};
+use crate::executor::builder::{SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID};
+use crate::executor::nonce::{parse_nonce_hash_from_account_data, NoncePool};
 
 #[derive(Debug, Clone)]
 pub struct GeyserConfig {
@@ -30,6 +36,7 @@ pub struct GeyserConfig {
 pub struct GeyserAccountUpdate {
     pub slot: u64,
     pub pubkey: PubkeyBytes,
+    pub owner: PubkeyBytes,
     pub lamports: u64,
     pub is_spl_token_account: bool,
     pub data: Vec<u8>,
@@ -38,9 +45,27 @@ pub struct GeyserAccountUpdate {
 // --- Wire-compatible Yellowstone Geyser protobuf subset (no protoc required) ---
 
 #[derive(Clone, PartialEq, ProstMessage)]
+struct SubscribeRequestFilterAccountsFilterMemcmp {
+    #[prost(uint64, tag = "1")]
+    pub offset: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, ProstMessage)]
+struct SubscribeRequestFilterAccountsFilter {
+    #[prost(message, optional, tag = "1")]
+    pub memcmp: Option<SubscribeRequestFilterAccountsFilterMemcmp>,
+}
+
+#[derive(Clone, PartialEq, ProstMessage)]
 struct SubscribeRequestFilterAccounts {
     #[prost(string, repeated, tag = "2")]
     pub account: Vec<String>,
+    #[prost(string, repeated, tag = "3")]
+    pub owner: Vec<String>,
+    #[prost(message, repeated, tag = "4")]
+    pub filters: Vec<SubscribeRequestFilterAccountsFilter>,
 }
 
 #[derive(Clone, PartialEq, ProstMessage)]
@@ -94,17 +119,51 @@ struct SubscribeUpdate {
 pub struct GeyserStateSync {
     cfg: GeyserConfig,
     balances: BalanceCache,
+    curves: CurveCache,
     watchlist: WatchlistCache,
     latest_slot: Arc<AtomicU64>,
+    hot_wallet: RwLock<Option<PubkeyBytes>>,
+    exit_engine: RwLock<Option<Arc<crate::exits::ExitEngine>>>,
+    nonce_pool: RwLock<Option<NoncePool>>,
 }
 
 impl GeyserStateSync {
-    pub fn new(cfg: GeyserConfig, balances: BalanceCache, watchlist: WatchlistCache) -> Self {
+    pub fn new(
+        cfg: GeyserConfig,
+        balances: BalanceCache,
+        curves: CurveCache,
+        watchlist: WatchlistCache,
+    ) -> Self {
         Self {
             cfg,
             balances,
+            curves,
             watchlist,
             latest_slot: Arc::new(AtomicU64::new(0)),
+            hot_wallet: RwLock::new(None),
+            exit_engine: RwLock::new(None),
+            nonce_pool: RwLock::new(None),
+        }
+    }
+
+    /// Configures hot wallet, `ExitEngine`, and `NoncePool` so Geyser pushes ephemeral token balances
+    /// AND advanced durable nonce blockhashes at `PROCESSED` commitment (~400ms / 1-slot re-arming).
+    pub fn attach_hot_wallet_tracker(
+        &self,
+        hot_wallet: PubkeyBytes,
+        exits: Arc<crate::exits::ExitEngine>,
+        nonces: NoncePool,
+    ) {
+        if hot_wallet != [0u8; 32] {
+            if let Ok(mut g) = self.hot_wallet.write() {
+                *g = Some(hot_wallet);
+            }
+        }
+        if let Ok(mut g) = self.exit_engine.write() {
+            *g = Some(exits);
+        }
+        if let Ok(mut g) = self.nonce_pool.write() {
+            *g = Some(nonces);
         }
     }
 
@@ -112,19 +171,34 @@ impl GeyserStateSync {
         self.latest_slot.load(Ordering::Relaxed)
     }
 
-    /// Applies an incoming Geyser account update into the lock-free `DashMap<PubkeyBytes, u64>`.
+    /// Applies an incoming Geyser account update into `BalanceCache`, `CurveCache`, `ExitEngine`, and `NoncePool`.
     #[inline]
     pub fn apply_account_update(&self, update: &GeyserAccountUpdate) {
         self.latest_slot.fetch_max(update.slot, Ordering::Relaxed);
-        if update.is_spl_token_account {
-            self.balances
-                .update_from_spl_data(update.pubkey, &update.data);
+        if update.owner == PUMPFUN_PROGRAM_ID {
+            self.curves
+                .update_from_pumpfun_data(update.pubkey, &update.data, update.slot);
+        } else if update.owner == SYSTEM_PROGRAM_ID && update.data.len() == 80 {
+            if let Some(hash) = parse_nonce_hash_from_account_data(&update.data) {
+                if let Ok(g) = self.nonce_pool.read() {
+                    if let Some(pool) = g.as_ref() {
+                        pool.update_hash(&update.pubkey, hash);
+                    }
+                }
+            }
+        } else if update.is_spl_token_account {
+            if let Some(amount) = self.balances.update_from_spl_data(update.pubkey, &update.data) {
+                if let Ok(g) = self.exit_engine.read() {
+                    if let Some(exits) = g.as_ref() {
+                        exits.set_token_balance_by_ata(&update.pubkey, amount);
+                    }
+                }
+            }
         } else {
             self.balances.set(update.pubkey, update.lamports);
         }
     }
 
-    /// Returns the current set of accounts to include in the Yellowstone Geyser subscription filter.
     pub fn subscription_accounts(&self) -> Vec<PubkeyBytes> {
         self.watchlist.watched_accounts()
     }
@@ -173,9 +247,65 @@ impl GeyserStateSync {
         if !watched.is_empty() {
             accounts.insert(
                 "whal_kols".to_string(),
-                SubscribeRequestFilterAccounts { account: watched },
+                SubscribeRequestFilterAccounts {
+                    account: watched,
+                    owner: vec![],
+                    filters: vec![],
+                },
             );
         }
+
+        // Subscribe to all SPL & Token-2022 accounts owned by our hot wallet (offset 32 = Token Account owner)
+        // AND all 80-byte SystemProgram durable nonce accounts authorized by our hot wallet (offset 8 = authority)
+        // so ephemeral token balances & advanced durable nonce hashes arrive at PROCESSED commitment (~400ms)!
+        if let Some(hw) = self.hot_wallet.read().ok().and_then(|g| *g) {
+            accounts.insert(
+                "whal_hot_wallet_tokens".to_string(),
+                SubscribeRequestFilterAccounts {
+                    account: vec![],
+                    owner: vec![
+                        pubkey_to_bs58(&TOKEN_2022_PROGRAM_ID),
+                        pubkey_to_bs58(&SPL_TOKEN_PROGRAM_ID),
+                    ],
+                    filters: vec![SubscribeRequestFilterAccountsFilter {
+                        memcmp: Some(SubscribeRequestFilterAccountsFilterMemcmp {
+                            offset: 32,
+                            bytes: hw.to_vec(),
+                        }),
+                    }],
+                },
+            );
+            accounts.insert(
+                "whal_hot_wallet_nonces".to_string(),
+                SubscribeRequestFilterAccounts {
+                    account: vec![],
+                    owner: vec![pubkey_to_bs58(&SYSTEM_PROGRAM_ID)],
+                    filters: vec![SubscribeRequestFilterAccountsFilter {
+                        memcmp: Some(SubscribeRequestFilterAccountsFilterMemcmp {
+                            offset: 8,
+                            bytes: hw.to_vec(),
+                        }),
+                    }],
+                },
+            );
+        }
+
+        // Subscribe to Pump.fun bonding-curve accounts (disc = 17b7f83760d8ac60 at offset 0)
+        // for live CurveCache reserves -> accurate 20%–38% slippage min_tokens_out on router buys!
+        accounts.insert(
+            "whal_pumpfun_curves".to_string(),
+            SubscribeRequestFilterAccounts {
+                account: vec![],
+                owner: vec![pubkey_to_bs58(&PUMPFUN_PROGRAM_ID)],
+                filters: vec![SubscribeRequestFilterAccountsFilter {
+                    memcmp: Some(SubscribeRequestFilterAccountsFilterMemcmp {
+                        offset: 0,
+                        bytes: vec![0x17, 0xb7, 0xf8, 0x37, 0x60, 0xd8, 0xac, 0x60],
+                    }),
+                }],
+            },
+        );
+
         let mut slots = HashMap::new();
         slots.insert("whal_slots".to_string(), SubscribeRequestFilterSlots {});
 
@@ -200,21 +330,24 @@ impl GeyserStateSync {
             .map_err(|e| format!("Geyser Subscribe failed: {e}"))?
             .into_inner();
 
-        info!(endpoint = %self.cfg.grpc_url, "Subscribed to Yellowstone Geyser gRPC");
+        info!(endpoint = %self.cfg.grpc_url, "Subscribed to Yellowstone Geyser gRPC (tokens + curves + slots)");
         while let Some(update) = stream.message().await.map_err(|e| e.to_string())? {
             if let Some(slot_msg) = update.slot {
                 self.latest_slot.fetch_max(slot_msg.slot, Ordering::Relaxed);
             }
             if let Some(acc_msg) = update.account {
                 if let Some(info) = acc_msg.account {
-                    if info.pubkey.len() == 32 {
+                    if info.pubkey.len() == 32 && info.owner.len() == 32 {
                         let mut pubkey = [0u8; 32];
                         pubkey.copy_from_slice(&info.pubkey);
-                        let is_spl = info.owner.as_slice() == SPL_TOKEN_PROGRAM_ID
-                            || info.owner.as_slice() == TOKEN_2022_PROGRAM_ID;
+                        let mut owner = [0u8; 32];
+                        owner.copy_from_slice(&info.owner);
+                        let is_spl =
+                            owner == SPL_TOKEN_PROGRAM_ID || owner == TOKEN_2022_PROGRAM_ID;
                         self.apply_account_update(&GeyserAccountUpdate {
                             slot: acc_msg.slot,
                             pubkey,
+                            owner,
                             lamports: info.lamports,
                             is_spl_token_account: is_spl,
                             data: info.data,
@@ -226,7 +359,6 @@ impl GeyserStateSync {
         Ok(())
     }
 
-    /// Establishes the Yellowstone Geyser gRPC transport channel with backoff reconnects.
     pub async fn connect_endpoint(&self) -> Result<tonic::transport::Channel, tonic::transport::Error> {
         let mut backoff_ms = 500u64;
         loop {

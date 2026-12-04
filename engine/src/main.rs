@@ -1,12 +1,10 @@
 //! Whal Bot Trading Engine binary entry point (`whal-engine`).
 //!
-//! Wires together:
-//! - Step 2: `whal-config` (typed config + hot reload)
-//! - Step 3: `/internal/engine` WebSocket bridge (snapshot, live telemetry, control-plane commands)
-//! - Step 7: `ingest` (ShredStream + Geyser + SignalDetector + OpportunityBus)
-//! - Step 8: `executor` (TxBuilder + Ed25519 Wire Signer + NoncePool + Multi-Lander SWQoS Fan-Out)
-//! - Step 9: `exits` (ExitEngine + Lighthouse) & `treasury` (Jupiter V6 / ZeroFi WSOL -> USDC Sweeper)
-//! - Step 10: `safety` (Hard Circuit Breakers + Shadow Mode + NonceHealthMonitor) & `metrics` (Prometheus `/metrics` + `/health`)
+//! Pure 0-slot / 1-slot Pump.fun Bonding-Curve Copy-Trading Engine (`E2x1` spec):
+//! - ShredStream + Geyser ingestion & pure watchlist `SignalDetector`
+//! - Native Solana v0 `TxBuilder` (0 ALTs, 0 custom programs, 100k CU, 182B Token-2022 ephemeral accounts)
+//! - Shared-nonce deduplication across the existing 9-provider Multi-Lander SWQoS fan-out stack
+//! - Pure event-driven 0-slot / 1-slot 100% mirror exit + `closeAccount` rent reclaim
 
 #[cfg(target_os = "linux")]
 #[global_allocator]
@@ -29,15 +27,15 @@ use tokio_tungstenite::{
 use tracing::{error, info, warn};
 
 use whal_engine::executor::{
-    builder::{build_venue_cpi_accounts, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID},
-    ExecutorRuntimeConfig, ExecutorService, ExecutorTelemetryEvent, HotWalletSigner, LanderConfig,
-    LanderId, NonceAccount, NoncePool, ProgramIds, TxVersion, V1TransactionConfig,
+    build_pumpfun_accounts, ExecutorRuntimeConfig, ExecutorService, ExecutorTelemetryEvent,
+    HotWalletSigner, LanderConfig, LanderId, NonceAccount, NoncePool, ProgramIds, TxVersion,
+    V1TransactionConfig, DEFAULT_COMPUTE_UNIT_LIMIT, SPL_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID,
 };
-use whal_engine::exits::{ExitEngine, ExitPolicy, LadderStep, LadderTrigger, SellTxParams};
+use whal_engine::exits::{ExitEngine, SellTxParams};
 use whal_engine::ingest::{
-    types::{compute_opportunity_key, pubkey_from_bs58, StrategyId, TriggerEvent, TriggerKind, WSOL_MINT},
-    GeyserConfig, IngestEngine, KolRule, LaunchFilterConfig, OpportunityBus, PubkeyBytes,
-    ShredStreamConfig, SignalDetector, Venue, WatchlistCache,
+    types::{compute_opportunity_key, pubkey_from_bs58, CopyTradeConfig, StrategyId, TriggerEvent, TriggerKind, WSOL_MINT},
+    GeyserConfig, IngestEngine, KolRule, OpportunityBus, PubkeyBytes, ShredStreamConfig,
+    SignalDetector, Venue, WatchlistCache,
 };
 use whal_engine::metrics::EngineMetrics;
 use whal_engine::safety::{HardSafetyLimits, SafetyCircuitBreakers};
@@ -106,7 +104,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Minimal zero-dependency HTTP server exposing Prometheus `/metrics` and Railway `/health`.
+/// Minimal zero-dependency HTTP server exposing Prometheus `/metrics` and `/health`.
 async fn run_metrics_server(bind: String, metrics: Arc<EngineMetrics>) {
     let listener = match TcpListener::bind(&bind).await {
         Ok(l) => l,
@@ -146,10 +144,12 @@ async fn run_metrics_server(bind: String, metrics: Arc<EngineMetrics>) {
     }
 }
 
-/// Parses a `config.apply` JSON payload from Step 3 and hot-reloads `ExecutorService` + `NoncePool`.
+/// Parses a `config.apply` JSON payload from the control plane and hot-reloads
+/// `ExecutorService`, `NoncePool`, and `CopyTradeConfig`.
 fn apply_bridge_config(
     cmd: &Value,
     executor: &ExecutorService,
+    detector: &SignalDetector,
     rpc_url: &str,
     default_hot_wallet: PubkeyBytes,
 ) {
@@ -160,7 +160,7 @@ fn apply_bridge_config(
         .and_then(|s| pubkey_from_bs58(s).ok())
         .unwrap_or(default_hot_wallet);
 
-    // Nonce pool — initialize `ready: false` until live RPC populates each 32-byte durable blockhash.
+    // Durable Nonce Pool (E2x1 5-account default)
     if let Some(arr) = cfg.pointer("/wallets/nonce_accounts").and_then(|v| v.as_array()) {
         let nonces: Vec<NonceAccount> = arr
             .iter()
@@ -181,13 +181,14 @@ fn apply_bridge_config(
                 let http = reqwest::Client::new();
                 let _ = pool.refresh_from_rpc(&http, &rpc).await;
             });
-            info!(count, "Updated durable nonce pool from control-plane config (refreshing hashes)");
+            info!(count, "Updated durable nonce pool from control-plane config");
         }
     }
 
-    // Parse all 9 SWQoS landers
-    let lander_defs: [(&str, LanderId); 9] = [
+    // Parse all 10 SWQoS landers (including E2x1 4-way stack: Astralane, Helius Sender, Jito, Direct SWQoS)
+    let lander_defs: [(&str, LanderId); 10] = [
         ("jito", LanderId::Jito),
+        ("helius_sender", LanderId::HeliusSender),
         ("nozomi", LanderId::Nozomi),
         ("stellium", LanderId::Stellium),
         ("landx", LanderId::Landx),
@@ -230,13 +231,13 @@ fn apply_bridge_config(
                 .and_then(|v| v.as_f64())
                 .map(|s| (s * 1_000_000_000.0).max(0.0) as u64)
                 .or_else(|| l.get("min_tip_lamports").and_then(|v| v.as_u64()))
-                .unwrap_or(100_000);
+                .unwrap_or(1_000_000);
             let max_tip_lamports = l
                 .get("max_tip_sol")
                 .and_then(|v| v.as_f64())
                 .map(|s| (s * 1_000_000_000.0).max(0.0) as u64)
                 .or_else(|| l.get("max_tip_lamports").and_then(|v| v.as_u64()))
-                .unwrap_or(5_000_000);
+                .unwrap_or(1_100_000);
             let fanout = l.get("fanout").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
 
             landers.push(LanderConfig {
@@ -252,197 +253,59 @@ fn apply_bridge_config(
         }
     }
 
-    let tx_version = match cfg
-        .pointer("/landers/tx/version")
-        .or_else(|| cfg.pointer("/execution/tx_version"))
-        .and_then(|v| v.as_str())
-    {
-        Some("v0") => TxVersion::V0,
-        _ => TxVersion::V1,
-    };
-    let buy_slot_ttl = cfg
-        .pointer("/strategy/buy_slot_ttl/max")
-        .or_else(|| cfg.pointer("/execution/buy_slot_ttl"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(4);
     let slippage_bps = cfg
         .pointer("/strategy/slippage_bps")
         .and_then(|v| v.as_u64())
-        .unwrap_or(1800)
-        .clamp(800, 3500);
+        .unwrap_or(2500)
+        .clamp(500, 5000);
     let cu_limit = cfg
         .pointer("/landers/tx/compute_unit_limit")
-        .or_else(|| cfg.pointer("/execution/compute_unit_limit"))
         .and_then(|v| v.as_u64())
-        .unwrap_or(200_000) as u32;
+        .unwrap_or(DEFAULT_COMPUTE_UNIT_LIMIT as u64) as u32;
     let loaded_accounts_limit = cfg
         .pointer("/landers/tx/loaded_accounts_data_size_limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(256 * 1024) as u32;
     let priority_fee_lamports = cfg
         .pointer("/landers/tx/priority_fee_lamports")
-        .or_else(|| cfg.pointer("/execution/priority_fee_lamports"))
         .and_then(|v| v.as_u64())
         .unwrap_or(100_000);
+
+    let mut copy_cfg = CopyTradeConfig::default();
+    if let Some(r) = cfg.pointer("/strategy/copy_ratio").and_then(|v| v.as_f64()) {
+        copy_cfg.copy_ratio = r.clamp(0.05, 5.0);
+    }
+    if let Some(sol) = cfg.pointer("/strategy/min_buy_sol").and_then(|v| v.as_f64()) {
+        copy_cfg.min_buy_lamports = (sol.clamp(0.01, 50.0) * 1_000_000_000.0) as u64;
+    }
+    if let Some(sol) = cfg.pointer("/strategy/max_buy_sol").and_then(|v| v.as_f64()) {
+        copy_cfg.max_buy_lamports = (sol.clamp(0.01, 100.0) * 1_000_000_000.0) as u64;
+    }
+    if let Some(sol) = cfg.pointer("/strategy/default_buy_sol").and_then(|v| v.as_f64()) {
+        copy_cfg.default_buy_lamports = (sol.clamp(0.01, 50.0) * 1_000_000_000.0) as u64;
+    }
+    copy_cfg.slippage_bps = slippage_bps;
+    detector.update_copy_config(copy_cfg.clone());
 
     let enabled_count = landers.iter().filter(|l| l.enabled).count();
     executor.hot_reload(ExecutorRuntimeConfig {
         hot_wallet,
-        tx_version,
+        tx_version: TxVersion::V0,
         v1_config: V1TransactionConfig {
             compute_unit_limit: cu_limit,
             loaded_accounts_data_size_limit: loaded_accounts_limit,
             priority_fee_lamports,
         },
-        lookup_tables: vec![],
-        buy_slot_ttl,
         slippage_bps,
         landers,
     });
-    info!(enabled_landers = enabled_count, buy_slot_ttl, slippage_bps, "Hot-reloaded ExecutorRuntimeConfig from bridge");
-}
-
-fn apply_bridge_exits(cmd: &Value, exits: &ExitEngine) {
-    let cfg = cmd.get("config").unwrap_or(cmd);
-    let Some(ex) = cfg.get("exits") else { return };
-    let mut policy = ExitPolicy::default();
-    if let Some(v) = ex.get("instant_tp_pct").and_then(|v| v.as_u64()) {
-        policy.instant_tp_pct = v.min(100);
-        policy.same_slot_take_profit_pct = v.min(100);
-        policy.same_slot_take_profit_enabled = v > 0;
-    }
-    if let Some(sl) = ex.get("stop_loss_pct") {
-        if sl.is_null() {
-            policy.stop_loss_pct = 0.0;
-        } else if let Some(v) = sl.as_f64() {
-            policy.stop_loss_pct = v.clamp(0.0, 99.0);
-        }
-    }
-    if let Some(v) = ex.get("fail_fast_sl_pct").and_then(|v| v.as_f64()) {
-        policy.fail_fast_sl_pct = v.clamp(0.0, 50.0);
-    }
-    if let Some(v) = ex.get("time_stop_secs").and_then(|v| v.as_u64()) {
-        policy.time_stop_secs = v.min(600);
-    }
-    if let Some(v) = ex.get("twap_drip_pct").and_then(|v| v.as_u64()) {
-        policy.twap_drip_pct = v.min(50);
-    }
-    if let Some(ts) = ex.get("trailing_stop_pct") {
-        if ts.is_null() {
-            policy.trailing_stop_pct = 0.0;
-        } else if let Some(v) = ts.as_f64() {
-            policy.trailing_stop_pct = v.clamp(0.0, 95.0);
-        }
-    }
-    if let Some(cf) = ex.get("curve_floor") {
-        if let Some(en) = cf.get("enabled").and_then(|v| v.as_bool()) {
-            policy.curve_floor_enabled = en;
-        }
-        if let Some(sol) = cf.get("min_real_sol_reserves_sol").and_then(|v| v.as_f64()) {
-            policy.min_liquidity_floor_lamports = (sol.max(0.0) * 1_000_000_000.0) as u64;
-        }
-    }
-    if let Some(arr) = ex.get("ladder").and_then(|v| v.as_array()) {
-        let mut steps = Vec::new();
-        for item in arr {
-            let sell_pct = item.get("sell_pct").and_then(|v| v.as_u64()).unwrap_or(0).min(100);
-            let trig = item.get("trigger");
-            let kind = trig.and_then(|t| t.get("kind")).and_then(|v| v.as_str()).unwrap_or("");
-            let val = trig.and_then(|t| t.get("value")).and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if sell_pct > 0 && val > 0.0 {
-                let trigger = match kind {
-                    "time_secs" => LadderTrigger::TimeSecs(val as u64),
-                    _ => LadderTrigger::PnlMultiple(val),
-                };
-                steps.push(LadderStep { sell_pct, trigger });
-            }
-        }
-        policy.ladder = steps;
-    }
     info!(
-        instant_tp_pct = policy.instant_tp_pct,
-        stop_loss_pct = policy.stop_loss_pct,
-        trailing_stop_pct = policy.trailing_stop_pct,
-        ladder_steps = policy.ladder.len(),
-        "Hot-reloaded ExitPolicy from bridge (1:1 Paper Mode parity)"
+        enabled_landers = enabled_count,
+        cu_limit,
+        slippage_bps,
+        copy_ratio = copy_cfg.copy_ratio,
+        "Hot-reloaded E2x1 ExecutorRuntimeConfig & CopyTradeConfig"
     );
-    exits.update_policy(policy);
-}
-
-fn apply_bridge_launch_filter(cmd: &Value, detector: &SignalDetector, executor: &ExecutorService) {
-    let cfg = cmd.get("config").unwrap_or(cmd);
-    let mut filter = LaunchFilterConfig::default();
-    if let Some(en) = cfg.pointer("/strategy/modes/pumpfun_create_snipe").and_then(|v| v.as_bool()) {
-        filter.enabled = en;
-    }
-    if let Some(cb) = cfg.pointer("/strategy/modes/creator_buyback").and_then(|v| v.as_bool()) {
-        filter.creator_buyback_enabled = cb;
-    }
-    if let Some(sol) = cfg.pointer("/strategy/default_buy_sol").and_then(|v| v.as_f64()) {
-        filter.default_buy_lamports = (sol.clamp(0.01, 50.0) * 1_000_000_000.0) as u64;
-    }
-    if let Some(lg) = cfg.pointer("/strategy/launch_gates") {
-        if let Some(sol) = lg.get("max_dev_buy_sol").and_then(|v| v.as_f64()) {
-            filter.max_dev_buy_lamports = (sol.clamp(0.1, 20.0) * 1_000_000_000.0) as u64;
-        }
-        if let Some(v) = lg.get("max_same_slot_buyers").and_then(|v| v.as_u64()) {
-            filter.max_same_slot_buyers = (v as usize).clamp(1, 20);
-        }
-        if let Some(v) = lg.get("min_organic_buyers").and_then(|v| v.as_u64()) {
-            filter.min_organic_buyers = (v as usize).clamp(1, 50);
-        }
-        if let Some(sol) = lg.get("min_organic_net_sol").and_then(|v| v.as_f64()) {
-            filter.min_organic_net_lamports = (sol.clamp(0.1, 100.0) * 1_000_000_000.0) as i64;
-        }
-        if let Some(sol) = lg.get("max_real_sol").and_then(|v| v.as_f64()) {
-            let lam = (sol.clamp(5.0, 85.0) * 1_000_000_000.0) as u64;
-            filter.max_real_sol_lamports = lam;
-            executor.set_launch_max_real_sol_lamports(lam);
-        }
-        if let Some(sol) = lg.get("mode_c_min_real_sol").and_then(|v| v.as_f64()) {
-            executor.set_mode_c_min_real_sol_lamports((sol.clamp(0.5, 30.0) * 1_000_000_000.0) as u64);
-        }
-        if let Some(secs) = lg.get("mint_loss_cooldown_secs").and_then(|v| v.as_u64()) {
-            executor.set_mint_loss_cooldown_secs(secs.min(7_200));
-        }
-        if let Some(arr) = lg.get("allowlisted_creators").and_then(|v| v.as_array()) {
-            filter.allowlisted_creators = arr
-                .iter()
-                .filter_map(|x| x.as_str().and_then(|s| pubkey_from_bs58(s.trim()).ok()))
-                .collect();
-        }
-    }
-    let generic_en = cfg
-        .pointer("/strategy/modes/generic_quote_snipe")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if generic_en {
-        let mut allowed = vec![WSOL_MINT];
-        if let Some(arr) = cfg.pointer("/strategy/generic_quote_mints").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    if let Ok(pk) = pubkey_from_bs58(s.trim()) {
-                        if !allowed.contains(&pk) {
-                            allowed.push(pk);
-                        }
-                    }
-                }
-            }
-        }
-        filter.allowed_quote_mints = allowed;
-    } else {
-        filter.allowed_quote_mints = vec![WSOL_MINT];
-    }
-    info!(
-        enabled = filter.enabled,
-        creator_buyback = filter.creator_buyback_enabled,
-        generic_quote_snipe = generic_en,
-        allowed_quotes = filter.allowed_quote_mints.len(),
-        min_dev_buy_lamports = filter.min_dev_buy_lamports,
-        default_buy_lamports = filter.default_buy_lamports,
-        "Hot-reloaded LaunchFilterConfig for LocalShred from bridge"
-    );
-    detector.update_launch_filter(filter);
 }
 
 fn apply_kol_upsert(cmd: &Value, watchlist: &WatchlistCache) -> Result<(), String> {
@@ -451,15 +314,7 @@ fn apply_kol_upsert(cmd: &Value, watchlist: &WatchlistCache) -> Result<(), Strin
     let label = k.get("label").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
     let pubkey_str = k.get("pubkey").and_then(|v| v.as_str()).ok_or("missing kol.pubkey")?;
     let pubkey = pubkey_from_bs58(pubkey_str).map_err(|e| e.to_string())?;
-    let quote = k.get("quote").and_then(|v| v.as_str()).unwrap_or("SOL");
-    let is_spl = quote != "SOL";
-    let scale = match quote {
-        "USDC" => 1_000_000.0,
-        "BONK" => 100_000.0,
-        _ => 1_000_000_000.0,
-    };
-    let trigger_margin = k.get("triggerMargin").and_then(|v| v.as_f64()).unwrap_or(0.02);
-    let buy_size_sol = k.get("buySizeSol").and_then(|v| v.as_f64()).unwrap_or(1.0);
+    let buy_size_sol = k.get("buySizeSol").and_then(|v| v.as_f64()).unwrap_or(0.5);
     let max_curve = k.get("maxCurveReserveSol").and_then(|v| v.as_f64()).unwrap_or(85.0);
     let enabled = k.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
 
@@ -468,8 +323,8 @@ fn apply_kol_upsert(cmd: &Value, watchlist: &WatchlistCache) -> Result<(), Strin
         label: label.clone(),
         pubkey,
         quote_token_account: None,
-        is_spl_quote: is_spl,
-        margin_lamports: (trigger_margin * scale).max(1.0) as u64,
+        is_spl_quote: false,
+        margin_lamports: 20_000_000,
         buy_size_lamports: (buy_size_sol * 1_000_000_000.0) as u64,
         max_curve_reserve_lamports: (max_curve * 1_000_000_000.0) as u64,
         enabled,
@@ -478,10 +333,8 @@ fn apply_kol_upsert(cmd: &Value, watchlist: &WatchlistCache) -> Result<(), Strin
         info!(
             kol = %label,
             pubkey = %pubkey_str,
-            buy_size_sol,
-            max_curve,
             watched_total = watchlist.watched_accounts().len(),
-            "Synced enabled KOL rule into LocalShred WatchlistCache"
+            "Synced enabled watchlist wallet"
         );
     }
     Ok(())
@@ -502,8 +355,6 @@ struct BridgeContext {
     outbound_tx: broadcast::Sender<Value>,
 }
 
-/// Connects to Step 3's `/internal/engine` WebSocket bridge, pushes an initial clean snapshot,
-/// forwards live engine events, and handles all control-plane commands.
 async fn run_bridge_loop(url: String, token: String, ctx: Arc<BridgeContext>) {
     if token.len() < 32 {
         warn!("WHAL_ENGINE_BRIDGE_TOKEN not set (<32 chars); bridge connection disabled");
@@ -535,7 +386,7 @@ async fn connect_bridge_once(
     req.headers_mut().insert("Authorization", auth_val);
 
     let (ws, _) = connect_async(req).await.map_err(|e| e.to_string())?;
-    info!(url = %url, "Connected to Step 3 control-plane bridge (/internal/engine)");
+    info!(url = %url, "Connected to control-plane bridge (/internal/engine)");
     let (mut sink, mut stream) = ws.split();
 
     let status = ctx
@@ -558,7 +409,7 @@ async fn connect_bridge_once(
             "landers": [],
             "sweeps": [],
             "inventory": [],
-            "rent": { "accountsClosed": 0, "reclaimedSol": 0.0, "openSeededAccounts": 0, "rentPerAccountSol": 0.00203928 },
+            "rent": { "accountsClosed": 0, "reclaimedSol": 0.0, "openSeededAccounts": 0, "rentPerAccountSol": 0.0021576 },
             "session": { "startedAt": started, "bursts": 0, "fills": 0, "txSent": 0, "realizedSol": 0.0 },
             "nonces": []
         }
@@ -567,7 +418,6 @@ async fn connect_bridge_once(
         .await
         .map_err(|e| e.to_string())?;
     let mut outbound_rx = ctx.outbound_tx.subscribe();
-    // Reconcile control plane with exact Rust ShadowTrader open positions on reconnect (clears stale ghosts).
     ctx.shadow_trader.emit_paper_positions(None);
 
     loop {
@@ -628,10 +478,13 @@ async fn connect_bridge_once(
                                 (true, None)
                             }
                             "config.apply" => {
-                                apply_bridge_config(&cmd, &ctx.executor, &ctx.rpc_url, ctx.default_hot_wallet);
-                                apply_bridge_exits(&cmd, &ctx.exit_engine);
-                                apply_bridge_exits(&cmd, &ctx.shadow_trader.exits());
-                                apply_bridge_launch_filter(&cmd, &ctx.detector, &ctx.executor);
+                                apply_bridge_config(
+                                    &cmd,
+                                    &ctx.executor,
+                                    &ctx.detector,
+                                    &ctx.rpc_url,
+                                    ctx.default_hot_wallet,
+                                );
                                 (true, None)
                             }
                             "kol.upsert" => match apply_kol_upsert(&cmd, &ctx.watchlist) {
@@ -669,29 +522,12 @@ async fn connect_bridge_once(
                                     let pool_s = t.get("poolPda").and_then(|v| v.as_str()).unwrap_or(mint_s);
                                     match (pubkey_from_bs58(mint_s), pubkey_from_bs58(pool_s)) {
                                         (Ok(mint), Ok(pool_pda)) => {
-                                            let venue = match t.get("venue").and_then(|v| v.as_str()).unwrap_or("Pump.fun") {
-                                                "PumpSwap" => Venue::PumpSwap,
-                                                "Raydium LaunchLab" => Venue::RaydiumLaunchLab,
-                                                "Raydium CPMM" => Venue::RaydiumCpmm,
-                                                _ => Venue::PumpFun,
-                                            };
-                                            let raw_slot = t.get("slot").and_then(|v| v.as_u64()).unwrap_or(0);
-                                            let latest_shred_slot = ctx.shredstream.latest_slot();
-                                            let kind_check = t.get("kind").and_then(|v| v.as_str()).unwrap_or("kol_buy");
-                                            let max_stale = if kind_check == "kol_buy" { 0u64 } else { 2u64 };
-                                            if raw_slot > 0 && latest_shred_slot > raw_slot.saturating_add(max_stale) {
-                                                info!(
-                                                    mint = mint_s,
-                                                    kind = kind_check,
-                                                    trigger_slot = raw_slot,
-                                                    latest_slot = latest_shred_slot,
-                                                    "Dropping stale bridge trigger.dispatch (exceeds Lighthouse TTL)"
-                                                );
-                                                (false, Some("Stale trigger exceeds Lighthouse TTL".into()))
-                                            } else {
-                                            let slot = if raw_slot > 0 { raw_slot } else { latest_shred_slot };
-                                            let buy_size_sol = t.get("buySizeSol").and_then(|v| v.as_f64()).unwrap_or(0.1).clamp(0.01, 50.0);
-                                            let max_curve_sol = t.get("maxCurveReserveSol").and_then(|v| v.as_f64()).unwrap_or(55.0);
+                                            let slot = t
+                                                .get("slot")
+                                                .and_then(|v| v.as_u64())
+                                                .filter(|&s| s > 0)
+                                                .unwrap_or_else(|| ctx.shredstream.latest_slot());
+                                            let buy_size_sol = t.get("buySizeSol").and_then(|v| v.as_f64()).unwrap_or(0.5).clamp(0.01, 50.0);
                                             let dex_accounts: Vec<PubkeyBytes> = t
                                                 .get("dexAccounts")
                                                 .and_then(|v| v.as_array())
@@ -701,64 +537,33 @@ async fn connect_bridge_once(
                                                         .collect()
                                                 })
                                                 .unwrap_or_default();
-                                            let kind_str = t.get("kind").and_then(|v| v.as_str()).unwrap_or("kol_buy");
-                                            let (strategy_id, kind) = if kind_str == "kol_buy" {
-                                                let kol_id = t.get("kolId").and_then(|v| v.as_str()).unwrap_or("kol").to_string();
-                                                let kol_wallet = t
-                                                    .get("kolWallet")
-                                                    .and_then(|v| v.as_str())
-                                                    .and_then(|s| pubkey_from_bs58(s).ok())
-                                                    .unwrap_or([0u8; 32]);
-                                                (
-                                                    StrategyId::KolBackrun,
-                                                    TriggerKind::KolBuy {
-                                                        kol_id,
-                                                        kol_wallet,
-                                                        watched_balance_account: kol_wallet,
-                                                        is_spl_quote: false,
-                                                        pre_balance: 0,
-                                                        balance_threshold: 0,
-                                                        estimated_kol_spend: (buy_size_sol * 1_000_000_000.0) as u64,
-                                                        buy_size_lamports: (buy_size_sol * 1_000_000_000.0) as u64,
-                                                        max_curve_reserve_lamports: (max_curve_sol * 1_000_000_000.0) as u64,
-                                                    },
-                                                )
-                                            } else {
-                                                let creator = t
-                                                    .get("creator")
-                                                    .and_then(|v| v.as_str())
-                                                    .and_then(|s| pubkey_from_bs58(s).ok())
-                                                    .unwrap_or([0u8; 32]);
-                                                let dev_buy_sol = t.get("devBuySol").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                                (
-                                                    StrategyId::PumpFunCreateV2Snipe,
-                                                    TriggerKind::ZeroBlockLaunch {
-                                                        creator,
-                                                        dev_buy_lamports: (buy_size_sol * 1_000_000_000.0) as u64,
-                                                        initial_dev_buy_lamports: (dev_buy_sol.max(0.0) * 1_000_000_000.0) as u64,
-                                                        name: t.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                                        symbol: t.get("symbol").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                                        uri: t.get("uri").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                                                    },
-                                                )
-                                            };
-                                            let opportunity_key = compute_opportunity_key(&mint, slot, strategy_id);
+                                            let kol_id = t.get("kolId").and_then(|v| v.as_str()).unwrap_or("kol").to_string();
+                                            let kol_wallet = t
+                                                .get("kolWallet")
+                                                .and_then(|v| v.as_str())
+                                                .and_then(|s| pubkey_from_bs58(s).ok())
+                                                .unwrap_or([0u8; 32]);
+                                            let lamports = (buy_size_sol * 1_000_000_000.0) as u64;
                                             let trigger = TriggerEvent {
-                                                opportunity_key,
-                                                strategy_id,
+                                                opportunity_key: compute_opportunity_key(&mint, slot, StrategyId::KolCopyTrade),
+                                                strategy_id: StrategyId::KolCopyTrade,
                                                 trigger_slot: slot,
                                                 detected_at_us: now_ms() * 1_000,
-                                                venue,
+                                                venue: Venue::PumpFun,
                                                 mint,
                                                 quote_mint: WSOL_MINT,
                                                 pool_pda,
                                                 dex_accounts,
-                                                kind,
+                                                kind: TriggerKind::KolBuy {
+                                                    kol_id,
+                                                    kol_wallet,
+                                                    estimated_kol_spend: lamports,
+                                                    buy_size_lamports: lamports,
+                                                    copied_tokens_out: 0,
+                                                },
                                             };
-                                            info!(mint = %mint_s, kind = %kind_str, slot, "Received bridge trigger.dispatch -> publishing to OpportunityBus");
                                             ctx.bus.publish(trigger);
                                             (true, None)
-                                            }
                                         }
                                         _ => (false, Some("Invalid mint or poolPda".into())),
                                     }
@@ -781,27 +586,12 @@ async fn connect_bridge_once(
                                     }
                                     Ok(mint_pk) => match ctx.exit_engine.get_position(&mint_pk) {
                                         Some(pos) => {
-                                            let progs = ctx.executor.programs();
-                                            let sell_router_program = progs.sell_router_program;
-                                            let target_dex = match pos.venue {
-                                                Venue::PumpFun => progs.pumpfun_program,
-                                                Venue::PumpSwap => progs.pumpswap_program,
-                                                Venue::RaydiumLaunchLab | Venue::RaydiumCpmm => progs.launchlab_program,
-                                            };
                                             let token_prog = if pos.is_token_2022 {
                                                 TOKEN_2022_PROGRAM_ID
                                             } else {
                                                 SPL_TOKEN_PROGRAM_ID
                                             };
                                             let hot_wallet = ctx.executor.hot_wallet();
-                                            let cpi_accounts = build_venue_cpi_accounts(
-                                                pos.venue,
-                                                &pos.dex_accounts,
-                                                hot_wallet,
-                                                pos.bot_token_account,
-                                                None,
-                                                token_prog,
-                                            );
                                             let exec = ctx.executor.clone();
                                             let exits = ctx.exit_engine.clone();
                                             let shred = ctx.shredstream.clone();
@@ -840,8 +630,6 @@ async fn connect_bridge_once(
                                                     }
                                                 };
 
-                                                // Force-sell loop: for 100% panic sell, re-check live on-chain balance and retry
-                                                // up to 4 times with 0 slippage floor until raw_tok_bal == 0 is confirmed on-chain!
                                                 let max_attempts: usize = if pct >= 100 { 4 } else { 1 };
                                                 for attempt in 0..max_attempts {
                                                     let raw_tok_bal = match fetch_bal().await {
@@ -850,55 +638,45 @@ async fn connect_bridge_once(
                                                             if pos.token_balance > 0 {
                                                                 pos.token_balance
                                                             } else {
-                                                                warn!(mint = %mint_log, attempt, "Force sell RPC balance check failed; retrying instead of deleting position");
                                                                 tokio::time::sleep(Duration::from_millis(600)).await;
                                                                 continue;
                                                             }
                                                         }
                                                     };
                                                     if raw_tok_bal == 0 {
-                                                        info!(mint = %mint_log, attempt, "Force sell confirmed 0 tokens remaining on-chain");
                                                         if pct >= 100 {
                                                             exits.remove_position(&mint_pk);
                                                         }
                                                         return;
                                                     }
+                                                    let live_dex_accs = exits
+                                                        .get_position(&mint_pk)
+                                                        .map(|p| p.dex_accounts)
+                                                        .unwrap_or_else(|| pos.dex_accounts.clone());
+                                                    let cpi_accounts = build_pumpfun_accounts(
+                                                        &live_dex_accs,
+                                                        hot_wallet,
+                                                        pos.bot_token_account,
+                                                        token_prog,
+                                                    );
+                                                    let live_slot = shred.latest_slot();
                                                     info!(
                                                         mint = %mint_log,
                                                         pct,
                                                         raw_tok_bal,
                                                         attempt = attempt + 1,
-                                                        max_attempts,
-                                                        "Executing forced manual sell (min_quote_out=0)"
+                                                        "Executing native Pump.fun manual sell (min_sol_output=0)"
                                                     );
-                                                    let live_dex_accs = exits
-                                                        .get_position(&mint_pk)
-                                                        .map(|p| p.dex_accounts)
-                                                        .unwrap_or_else(|| pos.dex_accounts.clone());
-                                                    let live_cpi = build_venue_cpi_accounts(
-                                                        pos.venue,
-                                                        &live_dex_accs,
-                                                        hot_wallet,
-                                                        pos.bot_token_account,
-                                                        None,
-                                                        token_prog,
-                                                    );
-                                                    let live_slot = shred.latest_slot();
                                                     let params = SellTxParams {
-                                                        sell_router_program,
-                                                        target_dex_program: target_dex,
-                                                        venue: pos.venue,
                                                         hot_wallet,
                                                         bot_token_account: pos.bot_token_account,
-                                                        pool_or_curve: pos.pool_or_curve,
                                                         is_token_2022: pos.is_token_2022,
                                                         pre_balance: raw_tok_bal,
                                                         sell_pct: pct,
-                                                        min_quote_out: 0,
-                                                        min_liquidity_floor_lamports: 0,
+                                                        min_sol_output: 0,
                                                         current_slot: if live_slot > 0 { live_slot } else { pos.opened_slot },
                                                         close_on_full_exit: close_on_full,
-                                                        cpi_accounts: if live_cpi.is_empty() { cpi_accounts.clone() } else { live_cpi },
+                                                        cpi_accounts,
                                                     };
                                                     let _ = exec.execute_sell(params).await;
                                                     if pct >= 100 {
@@ -967,7 +745,7 @@ async fn main() {
         config = ?args.config_path,
         metrics = %args.metrics_bind,
         bridge = %args.bridge_url,
-        "Starting whal-engine"
+        "Starting whal-engine (E2x1 native Pump.fun copy-trader)"
     );
 
     let metrics = Arc::new(EngineMetrics::default());
@@ -975,7 +753,7 @@ async fn main() {
     let engine_status = Arc::new(RwLock::new("PAUSED".to_string()));
     let (outbound_tx, _) = broadcast::channel::<Value>(512);
 
-    // Step 7: Live Ingest (Jito ShredStream + Yellowstone Geyser) & Opportunity Bus
+    // Live Ingest (Jito ShredStream + Yellowstone Geyser) & Opportunity Bus
     let ingest = IngestEngine::new(
         ShredStreamConfig {
             endpoint_url: env::var("WHAL_SHREDSTREAM_URL").unwrap_or_default(),
@@ -985,67 +763,61 @@ async fn main() {
             grpc_url: env::var("WHAL_GEYSER_URL").unwrap_or_default(),
             x_token: env::var("WHAL_GEYSER_TOKEN").ok(),
         },
-        LaunchFilterConfig::default(),
+        CopyTradeConfig::default(),
         None,
     );
     whal_engine::ingest::shredstream::load_alt_cache_from_disk();
     let _shred_handle = ingest.shredstream.clone().spawn_live();
-    let _geyser_handle = ingest.geyser.clone().spawn_live();
 
     let rpc_url = env::var("WHAL_RPC_HTTP_URL")
         .unwrap_or_else(|_| "https://api.mainnet-beta.solana.com".into());
 
-    // Step 8 & 9: Exit Engine + Executor Service with Ed25519 HotWalletSigner & Env Program IDs
-    let exit_engine = Arc::new(ExitEngine::new(ExitPolicy::default()));
+    // Position Tracker & Native v0 Executor
+    let exit_engine = Arc::new(ExitEngine::new());
+    let nonce_pool = NoncePool::new(vec![]);
+    // Attach hot wallet + exit_engine + nonce_pool to Yellowstone Geyser BEFORE spawning so
+    // ephemeral token balances & advanced durable nonce hashes arrive at PROCESSED commitment (~400ms).
+    ingest
+        .geyser
+        .attach_hot_wallet_tracker(hot_wallet_pubkey, exit_engine.clone(), nonce_pool.clone());
+    let _geyser_handle = ingest.geyser.clone().spawn_live();
+
     let (exec_tel_tx, mut exec_tel_rx) = mpsc::channel::<ExecutorTelemetryEvent>(256);
     let executor = Arc::new(ExecutorService::with_signer(
-        ProgramIds {
-            dedupe_program: env_pubkey("WHAL_DEDUPE_PROGRAM_ID"),
-            dedupe_state_account: env_pubkey("WHAL_DEDUPE_STATE_ACCOUNT"),
-            router_program: env_pubkey("WHAL_ROUTER_PROGRAM_ID"),
-            generic_quote_program: env_pubkey("WHAL_GENERIC_QUOTE_PROGRAM_ID"),
-            sell_router_program: env_pubkey("WHAL_SELL_ROUTER_PROGRAM_ID"),
-            pumpfun_program: whal_engine::ingest::detector::PUMPFUN_PROGRAM_ID,
-            pumpswap_program: whal_engine::ingest::detector::PUMPSWAP_PROGRAM_ID,
-            launchlab_program: whal_engine::ingest::detector::LAUNCHLAB_PROGRAM_ID,
-        },
-        NoncePool::new(vec![]),
+        ProgramIds::default(),
+        nonce_pool,
         ExecutorRuntimeConfig {
             hot_wallet: hot_wallet_pubkey,
             tx_version: TxVersion::V0,
-            v1_config: V1TransactionConfig {
-                compute_unit_limit: 200_000,
-                loaded_accounts_data_size_limit: 256 * 1024,
-                priority_fee_lamports: 100_000,
-            },
-            lookup_tables: vec![],
-            buy_slot_ttl: 4,
-            slippage_bps: 1800,
+            v1_config: V1TransactionConfig::default(),
+            slippage_bps: 2500,
             landers: vec![],
         },
         exec_tel_tx,
         signer.clone(),
         Some(exit_engine.clone()),
+        ingest.curves.clone(),
     ));
-    // Isolated Rust-Native Shadow (Paper) Trader — active ONLY when status == SHADOW, zero impact on RUNNING.
-    let shadow_exits = Arc::new(ExitEngine::new(ExitPolicy::default()));
+
+    // Isolated Shadow (Paper) Trader — active ONLY when status == SHADOW
+    let shadow_exits = Arc::new(ExitEngine::new());
     let shadow_trader = Arc::new(whal_engine::safety::ShadowTrader::new(
         shadow_exits.clone(),
         rpc_url.clone(),
         outbound_tx.clone(),
         ingest.shredstream.clone(),
-        ingest.detector.clone(),
-        executor.clone(),
     ));
     executor.set_shadow_trader(shadow_trader.clone());
     tokio::spawn(shadow_trader.clone().run_monitor_loop());
     {
-        let (shadow_dump_tx, mut shadow_dump_rx) = tokio::sync::mpsc::channel::<PubkeyBytes>(32);
-        ingest.shredstream.set_shadow_dev_dump_watcher(shadow_exits, shadow_dump_tx);
-        let st_dump = shadow_trader.clone();
+        let (shadow_exit_tx, mut shadow_exit_rx) = tokio::sync::mpsc::channel::<PubkeyBytes>(32);
+        ingest
+            .shredstream
+            .set_shadow_mirror_exit_watcher(shadow_exits, shadow_exit_tx);
+        let st_exit = shadow_trader.clone();
         tokio::spawn(async move {
-            while let Some(mint) = shadow_dump_rx.recv().await {
-                st_dump.on_dev_dump(mint);
+            while let Some(mint) = shadow_exit_rx.recv().await {
+                st_exit.on_mirror_exit(mint);
             }
         });
     }
@@ -1053,86 +825,43 @@ async fn main() {
     let _nonce_sync_handle = executor.nonce_pool().spawn_rpc_sync(rpc_url.clone(), 4);
     let _keepalive_handle = executor.clone().spawn_keepalive();
     let _exec_handle = executor.clone().spawn(ingest.bus.subscribe());
-
-    // 500ms KOL Pre-Slot Balance RPC Refresher + background v0 ALT cache loader for LocalShred
     whal_engine::ingest::shredstream::spawn_alt_cache_loader(rpc_url.clone());
-    {
-        let kol_rpc = rpc_url.clone();
-        let kol_watchlist = ingest.watchlist.clone();
-        let kol_balances = ingest.balances.clone();
-        tokio::spawn(async move {
-            let http = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()
-                .unwrap_or_default();
-            let mut ticker = tokio::time::interval(Duration::from_millis(500));
-            loop {
-                ticker.tick().await;
-                let accounts = kol_watchlist.watched_accounts();
-                if accounts.is_empty() {
-                    continue;
-                }
-                let keys: Vec<String> = accounts.iter().map(|a| bs58::encode(a).into_string()).collect();
-                let req_body = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "getMultipleAccounts",
-                    "params": [keys, { "encoding": "base64", "commitment": "processed" }]
-                });
-                if let Ok(resp) = http.post(&kol_rpc).json(&req_body).send().await {
-                    if let Ok(body) = resp.json::<Value>().await {
-                        if let Some(vals) = body.pointer("/result/value").and_then(|v| v.as_array()) {
-                            for (i, acc) in vals.iter().enumerate() {
-                                if let Some(pk) = accounts.get(i) {
-                                    let owner = acc.get("owner").and_then(|v| v.as_str()).unwrap_or("");
-                                    let is_token_acc = owner == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-                                        || owner == "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-                                    if is_token_acc {
-                                        if let Some(b64) = acc.pointer("/data/0").and_then(|v| v.as_str()) {
-                                            if let Ok(buf) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                                                kol_balances.update_from_spl_data(*pk, &buf);
-                                            }
-                                        }
-                                    } else if let Some(lamports) = acc.get("lamports").and_then(|v| v.as_u64()) {
-                                        kol_balances.set(*pk, lamports);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    }
 
-    // 0-Block Dev-Dump Instant Exit consumer (reacts in <1ms to creator Pump.fun sells seen in LocalShred!)
+    // 0-Slot / 1-Slot Mirrored Watchlist Exit consumer (fires instant 100% Pump.fun sell + closeAccount)
     {
-        let (dev_dump_tx, mut dev_dump_rx) = tokio::sync::mpsc::channel::<PubkeyBytes>(32);
-        ingest.shredstream.set_dev_dump_watcher(exit_engine.clone(), dev_dump_tx);
+        let (mirror_exit_tx, mut mirror_exit_rx) = tokio::sync::mpsc::channel::<PubkeyBytes>(32);
+        ingest
+            .shredstream
+            .set_mirror_exit_watcher(exit_engine.clone(), mirror_exit_tx);
         let dump_exits = exit_engine.clone();
+        let dump_balances = ingest.balances.clone();
         let dump_exec = executor.clone();
         let dump_shred = ingest.shredstream.clone();
-        let dump_detector = ingest.detector.clone();
-        let dump_watchlist = ingest.watchlist.clone();
         let dump_hot = hot_wallet_pubkey;
-        let dump_sell_router = env_pubkey("WHAL_SELL_ROUTER_PROGRAM_ID");
         let dump_rpc = rpc_url.clone();
         tokio::spawn(async move {
-            let dump_http = reqwest::Client::builder()
+            let http = reqwest::Client::builder()
                 .timeout(Duration::from_secs(2))
                 .build()
                 .unwrap_or_default();
             let mut recent: std::collections::HashMap<PubkeyBytes, u64> = std::collections::HashMap::new();
-            while let Some(mint) = dev_dump_rx.recv().await {
-                let now_ms = now_ms();
+            while let Some(mint) = mirror_exit_rx.recv().await {
+                let now = now_ms();
                 if let Some(&prev) = recent.get(&mint) {
-                    if now_ms.saturating_sub(prev) < 2_500 {
+                    if now.saturating_sub(prev) < 2_000 {
                         continue;
                     }
                 }
                 let Some(mut pos) = dump_exits.get_position(&mint) else { continue; };
+                // 0-RPC fast path: check Yellowstone Geyser PROCESSED balance cache first (<10ms)
                 if pos.token_balance == 0 {
-                    // Freshly opened position: do a fast 3x150ms processed RPC read on our ephemeral ATA before giving up.
+                    if let Some(bal) = dump_balances.get(&pos.bot_token_account).filter(|&b| b > 0) {
+                        pos.token_balance = bal;
+                        dump_exits.set_token_balance(&mint, bal);
+                    }
+                }
+                if pos.token_balance == 0 {
+                    // Fallback only if Geyser hasn't pushed yet: poll ephemeral token account up to 3x150ms.
                     let ata_str = bs58::encode(&pos.bot_token_account).into_string();
                     for _ in 0..3 {
                         let req = json!({
@@ -1141,7 +870,7 @@ async fn main() {
                             "method": "getAccountInfo",
                             "params": [ata_str, { "encoding": "base64", "commitment": "processed" }]
                         });
-                        if let Ok(r) = dump_http.post(&dump_rpc).json(&req).send().await {
+                        if let Ok(r) = http.post(&dump_rpc).json(&req).send().await {
                             if let Ok(v) = r.json::<Value>().await {
                                 if let Some(b64) = v.pointer("/result/value/data/0").and_then(|x| x.as_str()) {
                                     if let Ok(buf) = base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -1163,48 +892,35 @@ async fn main() {
                 if pos.token_balance == 0 {
                     continue;
                 }
-                recent.insert(mint, now_ms);
+                recent.insert(mint, now);
                 let token_prog = if pos.is_token_2022 {
-                    whal_engine::executor::TOKEN_2022_PROGRAM_ID
+                    TOKEN_2022_PROGRAM_ID
                 } else {
-                    whal_engine::executor::SPL_TOKEN_PROGRAM_ID
+                    SPL_TOKEN_PROGRAM_ID
                 };
-                let cpi_accounts = whal_engine::executor::builder::build_venue_cpi_accounts(
-                    pos.venue,
-                    &pos.dex_accounts,
+                let live_dex_accs = dump_exits
+                    .get_position(&mint)
+                    .map(|p| p.dex_accounts)
+                    .unwrap_or_else(|| pos.dex_accounts.clone());
+                let cpi_accounts = build_pumpfun_accounts(
+                    &live_dex_accs,
                     dump_hot,
                     pos.bot_token_account,
-                    None,
                     token_prog,
                 );
-                let target_dex_program = match pos.venue {
-                    Venue::PumpFun => dump_exec.programs().pumpfun_program,
-                    Venue::PumpSwap => dump_exec.programs().pumpswap_program,
-                    Venue::RaydiumLaunchLab | Venue::RaydiumCpmm => dump_exec.programs().launchlab_program,
-                };
-                if let Some(cr) = pos.creator {
-                    if dump_watchlist.match_signer(&cr).is_none() {
-                        dump_detector.block_rugged_creator(cr);
-                    }
-                }
                 info!(
                     mint = %bs58::encode(&mint).into_string(),
                     raw_tok_bal = pos.token_balance,
-                    "0-BLOCK DEV-DUMP / KOL EXIT DETECTED in LocalShred -> firing instant 100% 5-lander exit!"
+                    "0-slot / 1-slot WATCHLIST SELL detected -> firing 100% native Pump.fun exit + closeAccount"
                 );
                 let exec_clone = dump_exec.clone();
-                let params = whal_engine::exits::SellTxParams {
-                    sell_router_program: dump_sell_router,
-                    target_dex_program,
-                    venue: pos.venue,
+                let params = SellTxParams {
                     hot_wallet: dump_hot,
                     bot_token_account: pos.bot_token_account,
-                    pool_or_curve: pos.pool_or_curve,
                     is_token_2022: pos.is_token_2022,
                     pre_balance: pos.token_balance,
                     sell_pct: 100,
-                    min_quote_out: 0,
-                    min_liquidity_floor_lamports: 0,
+                    min_sol_output: 0,
                     current_slot: dump_shred.latest_slot(),
                     close_on_full_exit: true,
                     cpi_accounts,
@@ -1212,23 +928,14 @@ async fn main() {
                 tokio::spawn(async move {
                     let _ = exec_clone.execute_sell(params).await;
                 });
-                // Record cooldown AFTER spawning the emergency sell; skip cooldown on profitable (+18%+ armed) KOL mirror exits.
-                let is_dev_dump = pos.kol_id.is_none() || pos.kol_id.as_deref() == Some("creator_buyback");
-                if is_dev_dump || !pos.breakeven_armed {
-                    dump_exec.record_mint_loss_cooldown(mint);
-                }
             }
         });
     }
 
-    // 1s Live Exit Engine Monitor Loop (drives Fail-Fast SL, TWAP drip, Exit Ladder & 45s Time-Stop on live positions)
+    // 400ms RPC Position Balance + Live `creator_vault` Sync (no TP/SL/TWAP/ladder polling)
     {
         let exit_rpc = rpc_url.clone();
         let exit_mgr = exit_engine.clone();
-        let exit_exec = executor.clone();
-        let exit_shred = ingest.shredstream.clone();
-        let exit_hot = hot_wallet_pubkey;
-        let sell_router_prog = env_pubkey("WHAL_SELL_ROUTER_PROGRAM_ID");
         let exit_out = outbound_tx.clone();
         tokio::spawn(async move {
             let http = reqwest::Client::builder()
@@ -1238,7 +945,6 @@ async fn main() {
             let mut ticker = tokio::time::interval(Duration::from_millis(400));
             let mut zero_ticks: std::collections::HashMap<PubkeyBytes, u8> = std::collections::HashMap::new();
             let mut last_ui: std::collections::HashMap<PubkeyBytes, Value> = std::collections::HashMap::new();
-            let mut last_sell_at: std::collections::HashMap<PubkeyBytes, (u64, bool)> = std::collections::HashMap::new();
             let mut had_open_positions = false;
             loop {
                 ticker.tick().await;
@@ -1246,7 +952,6 @@ async fn main() {
                 if open.is_empty() {
                     zero_ticks.clear();
                     last_ui.clear();
-                    last_sell_at.clear();
                     if had_open_positions {
                         had_open_positions = false;
                         let _ = exit_out.send(json!({
@@ -1261,18 +966,10 @@ async fn main() {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let mut keys: Vec<String> = Vec::with_capacity(open.len() * 3);
+                let mut keys: Vec<String> = Vec::with_capacity(open.len() * 2);
                 for p in &open {
-                    if p.venue == Venue::PumpSwap && p.dex_accounts.len() > 8 {
-                        // PumpSwap live price = pool_quote_vault[64..72] / pool_base_vault[64..72]
-                        keys.push(bs58::encode(&p.dex_accounts[7]).into_string());
-                        keys.push(bs58::encode(&p.bot_token_account).into_string());
-                        keys.push(bs58::encode(&p.dex_accounts[8]).into_string());
-                    } else {
-                        keys.push(bs58::encode(&p.pool_or_curve).into_string());
-                        keys.push(bs58::encode(&p.bot_token_account).into_string());
-                        keys.push(bs58::encode(&p.pool_or_curve).into_string());
-                    }
+                    keys.push(bs58::encode(&p.pool_or_curve).into_string());
+                    keys.push(bs58::encode(&p.bot_token_account).into_string());
                 }
                 let req_body = json!({
                     "jsonrpc": "2.0",
@@ -1294,74 +991,45 @@ async fn main() {
                 }
                 let mut live_ui_positions: Vec<Value> = Vec::with_capacity(open.len());
                 for (i, pos) in open.iter().enumerate() {
-                    let b64 = vals
-                        .get(i * 3)
+                    let curve_b64 = vals
+                        .get(i * 2)
                         .and_then(|v| v.pointer("/data/0"))
                         .and_then(|v| v.as_str());
-                    let (price_sol, v_sol_lamports, real_sol_lamports) = if pos.venue == Venue::PumpSwap && pos.dex_accounts.len() > 8 {
-                        let q_b64 = vals
-                            .get(i * 3 + 2)
-                            .and_then(|v| v.pointer("/data/0"))
-                            .and_then(|v| v.as_str());
-                        match (
-                            b64.and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()),
-                            q_b64.and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()),
-                        ) {
-                            (Some(base_buf), Some(quote_buf)) if base_buf.len() >= 72 && quote_buf.len() >= 72 => {
-                                let base_tok = u64::from_le_bytes(base_buf[64..72].try_into().unwrap_or([0; 8])) as f64 / 1e6;
-                                let quote_sol = u64::from_le_bytes(quote_buf[64..72].try_into().unwrap_or([0; 8]));
-                                let px = if base_tok > 0.0 { (quote_sol as f64 / 1e9) / base_tok } else { 0.0 };
-                                (px, quote_sol, quote_sol)
-                            }
-                            _ => (0.0, 30_000_000_000, 30_000_000_000),
-                        }
-                    } else {
-                        match b64.and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) {
-                            Some(buf) if buf.len() >= 24 => {
-                                if pos.venue == Venue::PumpFun && buf.len() >= 81 {
-                                    if let Ok(live_creator) = <[u8; 32]>::try_from(&buf[49..81]) {
-                                        if live_creator != [0u8; 32] {
-                                            let live_vault = whal_engine::ingest::detector::derive_pumpfun_creator_vault(&live_creator);
-                                            exit_mgr.sync_creator_vault(&pos.mint, live_vault);
-                                        }
+                    let price_sol = match curve_b64.and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) {
+                        Some(buf) if buf.len() >= 24 => {
+                            // Keep creator_vault synced from live bonding curve (fixes E2x1 Custom: 2006 blind spot)
+                            if buf.len() >= 81 {
+                                if let Ok(live_creator) = <[u8; 32]>::try_from(&buf[49..81]) {
+                                    if live_creator != [0u8; 32] {
+                                        let live_vault = whal_engine::ingest::detector::derive_pumpfun_creator_vault(&live_creator);
+                                        exit_mgr.sync_creator_vault(&pos.mint, live_vault);
                                     }
                                 }
-                                // Once Pump.fun curve graduates (`complete == 1`), release bonding-curve monitor slot so max-5 isn't wedged (tokens stay in wallet).
-                                if pos.venue == Venue::PumpFun && buf.len() >= 49 && buf[48] == 1 {
-                                    warn!(
-                                        mint = %bs58::encode(&pos.mint).into_string(),
-                                        "Pump.fun curve graduated (complete=1) -> releasing bonding-curve monitor slot"
-                                    );
-                                    zero_ticks.remove(&pos.mint);
-                                    last_ui.remove(&pos.mint);
-                                    last_sell_at.remove(&pos.mint);
-                                    exit_mgr.remove_position(&pos.mint);
-                                    continue;
-                                } else {
-                                let v_tokens = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8])) as f64 / 1e6;
-                                let v_sol = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
-                                let real_sol = if buf.len() >= 40 {
-                                    u64::from_le_bytes(buf[32..40].try_into().unwrap_or([0; 8]))
-                                } else {
-                                    v_sol.saturating_sub(30_000_000_000)
-                                };
-                                let px = if v_tokens > 0.0 { (v_sol as f64 / 1e9) / v_tokens } else { 0.0 };
-                                (px, v_sol, real_sol)
-                                }
                             }
-                            _ => (0.0, 30_000_000_000, 30_000_000_000),
+                            if buf.len() >= 49 && buf[48] == 1 {
+                                warn!(
+                                    mint = %bs58::encode(&pos.mint).into_string(),
+                                    "Pump.fun curve graduated (complete=1) -> releasing monitor slot"
+                                );
+                                zero_ticks.remove(&pos.mint);
+                                last_ui.remove(&pos.mint);
+                                exit_mgr.remove_position(&pos.mint);
+                                continue;
+                            }
+                            let v_tokens = u64::from_le_bytes(buf[8..16].try_into().unwrap_or([0; 8])) as f64 / 1e6;
+                            let v_sol = u64::from_le_bytes(buf[16..24].try_into().unwrap_or([0; 8]));
+                            if v_tokens > 0.0 { (v_sol as f64 / 1e9) / v_tokens } else { 0.0 }
                         }
+                        _ => 0.0,
                     };
                     let tok_b64 = vals
-                        .get(i * 3 + 1)
+                        .get(i * 2 + 1)
                         .and_then(|v| v.pointer("/data/0"))
                         .and_then(|v| v.as_str());
                     let raw_tok_bal: u64 = match tok_b64.and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()) {
                         Some(buf) if buf.len() >= 72 => u64::from_le_bytes(buf[64..72].try_into().unwrap_or([0; 8])),
                         _ => 0,
                     };
-                    // Auto-prune unconfirmed/reverted buys after 6s; for confirmed live positions require
-                    // 3 consecutive zero-balance ticks (1.2s) before closing so a 1-tick RPC blip never triggers a duplicate close.
                     if raw_tok_bal == 0 {
                         if pos.initial_tokens > 0.0 {
                             let cnt = zero_ticks.entry(pos.mint).or_insert(0);
@@ -1374,7 +1042,6 @@ async fn main() {
                             }
                             zero_ticks.remove(&pos.mint);
                             last_ui.remove(&pos.mint);
-                            last_sell_at.remove(&pos.mint);
                             exit_mgr.remove_position(&pos.mint);
                         } else if now_secs.saturating_sub(pos.opened_at_secs) >= 6 {
                             exit_mgr.remove_position(&pos.mint);
@@ -1385,78 +1052,13 @@ async fn main() {
                     exit_mgr.set_token_balance(&pos.mint, raw_tok_bal);
                     let ui_tokens = raw_tok_bal as f64 / 1e6;
                     let init_toks = if pos.initial_tokens > 0.0 { pos.initial_tokens } else { ui_tokens };
-                    let ui_price = if price_sol > 0.0 { price_sol } else if init_toks > 0.0 { pos.entry_price_sol / init_toks } else { 0.0 };
-                    let (sell_cooling_down, full_sell_cooling_down) = last_sell_at
-                        .get(&pos.mint)
-                        .map(|&(t, was_full)| {
-                            let active = now_ms().saturating_sub(t) < 1_500;
-                            (active, active && was_full)
-                        })
-                        .unwrap_or((false, false));
-                    if raw_tok_bal > 0 && price_sol > 0.0 {
-                        if let Some(order) = exit_mgr.on_price_update_with_real_sol(&pos.mint, price_sol, ui_tokens, v_sol_lamports, real_sol_lamports, now_secs, !sell_cooling_down) {
-                            // Allow 100% emergency exits to bypass a partial-sell cooldown, while still honoring 1.5s cooldown after an in-flight 100% exit.
-                            if !sell_cooling_down || (order.sell_pct >= 100 && !full_sell_cooling_down) {
-                            last_sell_at.insert(pos.mint, (now_ms(), order.sell_pct >= 100));
-                            let closing_at_loss = order.sell_pct >= 100 && init_toks > 0.0 && (price_sol * init_toks) < pos.entry_price_sol;
-                            if closing_at_loss
-                                || order.reason.contains("Fail-fast")
-                                || order.reason.contains("Hard stop")
-                                || order.reason.contains("Liquidity floor")
-                                || order.reason.contains("Time-stop")
-                                || order.reason.contains("Time cap")
-                                || order.reason.contains("Dev dump")
-                            {
-                                exit_exec.record_mint_loss_cooldown(pos.mint);
-                            }
-                            info!(
-                                mint = %bs58::encode(&pos.mint).into_string(),
-                                sell_pct = order.sell_pct,
-                                reason = order.reason,
-                                "ExitEngine triggered automated live sell"
-                            );
-                            let target_dex = match pos.venue {
-                                Venue::PumpFun => whal_engine::ingest::detector::PUMPFUN_PROGRAM_ID,
-                                Venue::PumpSwap => whal_engine::ingest::detector::PUMPSWAP_PROGRAM_ID,
-                                Venue::RaydiumLaunchLab | Venue::RaydiumCpmm => whal_engine::ingest::detector::LAUNCHLAB_PROGRAM_ID,
-                            };
-                            let tok_prog = if pos.is_token_2022 { TOKEN_2022_PROGRAM_ID } else { SPL_TOKEN_PROGRAM_ID };
-                            let live_dex_accs = exit_mgr
-                                .get_position(&pos.mint)
-                                .map(|p| p.dex_accounts)
-                                .unwrap_or_else(|| pos.dex_accounts.clone());
-                            let cpi_accounts = build_venue_cpi_accounts(
-                                pos.venue,
-                                &live_dex_accs,
-                                exit_hot,
-                                pos.bot_token_account,
-                                None,
-                                tok_prog,
-                            );
-                            let params = SellTxParams {
-                                sell_router_program: sell_router_prog,
-                                target_dex_program: target_dex,
-                                venue: pos.venue,
-                                hot_wallet: exit_hot,
-                                bot_token_account: pos.bot_token_account,
-                                pool_or_curve: pos.pool_or_curve,
-                                is_token_2022: pos.is_token_2022,
-                                pre_balance: raw_tok_bal,
-                                sell_pct: order.sell_pct,
-                                min_quote_out: 0,
-                                min_liquidity_floor_lamports: 0,
-                                current_slot: exit_shred.latest_slot(),
-                                close_on_full_exit: order.close_account,
-                                cpi_accounts,
-                            };
-                            let sell_exec = Arc::clone(&exit_exec);
-                            tokio::spawn(async move {
-                                let _ = sell_exec.execute_sell(params).await;
-                            });
-                            }
-                        }
-                    }
-                    // Keep position visible in Active Positions until raw_tok_bal == 0 is confirmed on-chain!
+                    let ui_price = if price_sol > 0.0 {
+                        price_sol
+                    } else if init_toks > 0.0 {
+                        pos.entry_sol / init_toks
+                    } else {
+                        0.0
+                    };
                     let m = bs58::encode(&pos.mint).into_string();
                     let ui_val = json!({
                         "id": format!("live_{}", &m[..m.len().min(12)]),
@@ -1466,10 +1068,10 @@ async fn main() {
                         "kolId": pos.kol_id,
                         "openedAt": pos.opened_at_secs * 1_000,
                         "openedSlot": pos.opened_slot,
-                        "entrySol": pos.entry_price_sol,
+                        "entrySol": pos.entry_sol,
                         "initialTokens": init_toks,
                         "tokens": ui_tokens,
-                        "entryPrice": if init_toks > 0.0 { pos.entry_price_sol / init_toks } else { pos.entry_price_sol },
+                        "entryPrice": if init_toks > 0.0 { pos.entry_sol / init_toks } else { pos.entry_sol },
                         "price": ui_price,
                         "realizedSol": 0.0,
                         "pendingSell": Value::Null
@@ -1485,7 +1087,7 @@ async fn main() {
         });
     }
 
-    // Forward Executor telemetry -> Step 3 Control Plane bridge
+    // Forward Executor telemetry -> Control Plane bridge
     let exec_out = outbound_tx.clone();
     tokio::spawn(async move {
         while let Some(ev) = exec_tel_rx.recv().await {
@@ -1510,7 +1112,6 @@ async fn main() {
     ));
     let _sweep_handle = sweeper.spawn();
 
-    // Forward Treasury sweeps -> Step 3 Control Plane bridge
     let sweep_out = outbound_tx.clone();
     tokio::spawn(async move {
         while let Some(rec) = sweep_rx.recv().await {
@@ -1521,7 +1122,7 @@ async fn main() {
         }
     });
 
-    // Periodic live slot_tick forwarder (from ShredStream / Geyser) with real NoncePool telemetry
+    // Periodic live slot_tick forwarder
     let slot_out = outbound_tx.clone();
     let shred_ref = ingest.shredstream.clone();
     let geyser_ref = ingest.geyser.clone();
@@ -1551,204 +1152,7 @@ async fn main() {
         }
     });
 
-    // Fhbh1D parity: Background Zero-Balance ATA Rent-Reclaim Sweeper (reclaims 0.002039 SOL per empty SPL/T22 ATA every 5m)
-    if !rpc_url.is_empty() && signer.is_some() {
-        let rent_rpc = rpc_url.clone();
-        let rent_signer = signer.clone().unwrap();
-        let rent_exits = exit_engine.clone();
-        let rent_wallet = hot_wallet_pubkey;
-        let rent_wallet_str = bs58::encode(&rent_wallet).into_string();
-        tokio::spawn(async move {
-            const USDC_MINT_STR: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-            const WSOL_MINT_STR: &str = "So11111111111111111111111111111111111111112";
-            let http = reqwest::Client::builder()
-                .timeout(Duration::from_secs(6))
-                .build()
-                .unwrap_or_default();
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            let mut ticker = tokio::time::interval(Duration::from_secs(300));
-            let mut skip_atas: std::collections::HashSet<PubkeyBytes> = std::collections::HashSet::new();
-            loop {
-                ticker.tick().await;
-                let open_mints: std::collections::HashSet<String> = rent_exits
-                    .list_positions()
-                    .into_iter()
-                    .map(|p| bs58::encode(&p.mint).into_string())
-                    .collect();
-                let mut close_ixs: Vec<whal_engine::executor::InstructionSpec> = Vec::new();
-                for (prog_str, prog_pk) in [
-                    ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", SPL_TOKEN_PROGRAM_ID),
-                    ("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", TOKEN_2022_PROGRAM_ID),
-                ] {
-                    let body = json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "getTokenAccountsByOwner",
-                        "params": [rent_wallet_str, { "programId": prog_str }, { "encoding": "jsonParsed" }]
-                    });
-                    let Ok(resp) = http.post(&rent_rpc).json(&body).send().await else { continue };
-                    let Ok(v) = resp.json::<Value>().await else { continue };
-                    let Some(vals) = v.pointer("/result/value").and_then(|x| x.as_array()) else { continue };
-                    for item in vals {
-                        if close_ixs.len() >= 12 {
-                            break;
-                        }
-                        let amt = item
-                            .pointer("/account/data/parsed/info/tokenAmount/amount")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("1");
-                        if amt != "0" {
-                            continue;
-                        }
-                        let state_s = item
-                            .pointer("/account/data/parsed/info/state")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("initialized");
-                        if state_s == "frozen" {
-                            continue;
-                        }
-                        if let Some(close_auth) = item
-                            .pointer("/account/data/parsed/info/closeAuthority")
-                            .and_then(|x| x.as_str())
-                        {
-                            if close_auth != rent_wallet_str {
-                                continue;
-                            }
-                        }
-                        // Skip Token-2022 accounts with non-zero withheld transfer fees (cannot be closed until harvested)
-                        let has_withheld = item
-                            .pointer("/account/data/parsed/info/extensions")
-                            .and_then(|x| x.as_array())
-                            .map(|exts| {
-                                exts.iter().any(|ext| {
-                                    ext.get("extension").and_then(|e| e.as_str()) == Some("transferFeeAmount")
-                                        && ext
-                                            .pointer("/state/withheldAmount")
-                                            .map(|w| w.as_u64().unwrap_or(0) > 0 || w.as_str().map(|s| s != "0").unwrap_or(false))
-                                            .unwrap_or(false)
-                                })
-                            })
-                            .unwrap_or(false);
-                        if has_withheld {
-                            continue;
-                        }
-                        let mint_s = item
-                            .pointer("/account/data/parsed/info/mint")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("");
-                        if mint_s == USDC_MINT_STR || mint_s == WSOL_MINT_STR || open_mints.contains(mint_s) {
-                            continue;
-                        }
-                        let Some(ata_str) = item.get("pubkey").and_then(|x| x.as_str()) else { continue };
-                        let Ok(ata_pk) = pubkey_from_bs58(ata_str) else { continue };
-                        if skip_atas.contains(&ata_pk) {
-                            continue;
-                        }
-                        close_ixs.push(whal_engine::executor::InstructionSpec {
-                            label: "rent_reclaim_close_ata",
-                            program_id: prog_pk,
-                            accounts: vec![
-                                whal_engine::executor::AccountMetaSpec { pubkey: ata_pk, is_signer: false, is_writable: true },
-                                whal_engine::executor::AccountMetaSpec { pubkey: rent_wallet, is_signer: false, is_writable: true },
-                                whal_engine::executor::AccountMetaSpec { pubkey: rent_wallet, is_signer: true, is_writable: false },
-                            ],
-                            data: vec![9u8], // SPL Token / Token-2022 CloseAccount
-                        });
-                    }
-                }
-                if close_ixs.is_empty() {
-                    continue;
-                }
-                let bh_body = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "getLatestBlockhash",
-                    "params": [{ "commitment": "confirmed" }]
-                });
-                let Ok(bh_resp) = http.post(&rent_rpc).json(&bh_body).send().await else { continue };
-                let Ok(bh_val) = bh_resp.json::<Value>().await else { continue };
-                let Some(bh_str) = bh_val.pointer("/result/value/blockhash").and_then(|x| x.as_str()) else { continue };
-                let Ok(bh) = pubkey_from_bs58(bh_str) else { continue };
-                let count = close_ixs.len();
-                let mut ixs = Vec::with_capacity(count + 2);
-                let mut cu_lim = Vec::with_capacity(5);
-                cu_lim.push(2u8);
-                cu_lim.extend_from_slice(&100_000u32.to_le_bytes());
-                ixs.push(whal_engine::executor::InstructionSpec {
-                    label: "rent_cu_limit",
-                    program_id: pubkey_from_bs58("ComputeBudget111111111111111111111111111111").unwrap_or([0u8; 32]),
-                    accounts: vec![],
-                    data: cu_lim,
-                });
-                let mut cu_px = Vec::with_capacity(9);
-                cu_px.push(3u8);
-                cu_px.extend_from_slice(&25_000u64.to_le_bytes());
-                ixs.push(whal_engine::executor::InstructionSpec {
-                    label: "rent_cu_price",
-                    program_id: pubkey_from_bs58("ComputeBudget111111111111111111111111111111").unwrap_or([0u8; 32]),
-                    accounts: vec![],
-                    data: cu_px,
-                });
-                ixs.extend(close_ixs);
-                let built = whal_engine::executor::BuiltTransaction {
-                    version: TxVersion::V1,
-                    v1_config: None,
-                    lookup_tables: vec![],
-                    recent_blockhash: bh,
-                    fee_payer: rent_wallet,
-                    ephemeral_token_account: [0u8; 32],
-                    ephemeral_seed: String::new(),
-                    instructions: ixs,
-                };
-                let (wire_bytes, sig_bs58) = whal_engine::executor::serialize_and_sign_tx(&built, &rent_signer);
-                let tx_b64 = base64::engine::general_purpose::STANDARD.encode(&wire_bytes);
-                let send_body = json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "sendTransaction",
-                    "params": [tx_b64, { "encoding": "base64", "skipPreflight": false }]
-                });
-                match http.post(&rent_rpc).json(&send_body).send().await {
-                    Ok(r) => {
-                        let txt = r.text().await.unwrap_or_default();
-                        if txt.contains(r#""error""#) {
-                            // Parse exact InstructionError index from RPC response so ONLY the offending ATA is quarantined.
-                            let offending_idx = serde_json::from_str::<Value>(&txt)
-                                .ok()
-                                .and_then(|v| v.pointer("/error/data/err/InstructionError/0").and_then(|x| x.as_u64()))
-                                .map(|n| n as usize);
-                            if let Some(ix_idx) = offending_idx.filter(|&i| i >= 2) {
-                                if let Some(bad_ix) = built.instructions.get(ix_idx) {
-                                    if let Some(acc) = bad_ix.accounts.first() {
-                                        skip_atas.insert(acc.pubkey);
-                                    }
-                                }
-                            }
-                            warn!(
-                                closed_atas = count,
-                                offending_idx = ?offending_idx,
-                                quarantined = skip_atas.len(),
-                                sig = %sig_bs58,
-                                rpc_resp = %&txt[..txt.len().min(180)],
-                                "Rent-reclaim sweeper RPC preflight rejected batch"
-                            );
-                        } else {
-                            info!(
-                                closed_atas = count,
-                                reclaimed_sol = count as f64 * 0.00203928,
-                                sig = %sig_bs58,
-                                rpc_resp = %&txt[..txt.len().min(120)],
-                                "Rent-reclaim sweeper submitted CloseAccount batch"
-                            );
-                        }
-                    }
-                    Err(e) => warn!(error = %e, "Rent-reclaim sweeper sendTransaction failed"),
-                }
-            }
-        });
-    }
-
-    // 4s Recent Blockhash RPC refresher (enables live execution even when durable nonce pool is 0/0)
+    // 4s Recent Blockhash RPC fallback refresher
     if !rpc_url.is_empty() {
         let bh_exec = executor.clone();
         let bh_rpc = rpc_url.clone();
@@ -1776,7 +1180,6 @@ async fn main() {
         });
     }
 
-    // Step 10: Prometheus /metrics + /health server & Step 3 /internal/engine bridge
     let bridge_ctx = Arc::new(BridgeContext {
         engine_status,
         executor,

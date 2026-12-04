@@ -40,7 +40,7 @@ function Rail() {
       <nav aria-label="Primary" className="sticky top-0 z-40 hidden h-screen w-16 shrink-0 flex-col items-center gap-2 border-r border-line bg-bg py-3 md:flex">
         <Link href="/" aria-label="Whal Bot home" className="mb-5 block size-9 overflow-hidden rounded-[0.65rem]">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/logo.png" alt="" className="size-full" />
+          <img src="/Banner.png" alt="Axe Bot" className="size-full bg-white object-contain p-0.5" />
         </Link>
         {NAV.map((n) => <RailLink key={n.href} item={n} active={isActive(n.href)} />)}
         <div className="mt-auto flex flex-col items-center gap-2">
@@ -94,6 +94,7 @@ function Toasts() {
 
 function Gate({ children }: { children: ReactNode }) {
   const { auth } = useTerminal();
+  if (!auth.ready) return <main className="min-h-screen bg-bg" />;
   return auth.required ? <LoginScreen /> : <>{children}</>;
 }
 

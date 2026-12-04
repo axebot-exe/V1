@@ -8,7 +8,7 @@ import { useTerminal } from '@/lib/store';
 import type { LanderId, RevertBreakdown, Venue } from '@/lib/types';
 
 export const LANDER_NAME: Record<LanderId, string> = {
-  jito: 'Jito', nozomi: 'Nozomi', stellium: 'Stellium', landx: 'LandX', bloom: 'Bloom / BlockRazor', astralane: 'Astralane', glaive: 'Glaive', fastlanes: 'Speed / FastLanes', tpu: 'Direct TPU',
+  astralane: 'Astralane', helius_sender: 'Helius Sender', jito: 'Jito', tpu: 'Direct TPU', nozomi: 'Nozomi', stellium: 'Stellium', landx: 'LandX', bloom: 'Bloom / BlockRazor', glaive: 'Glaive', fastlanes: 'Speed / FastLanes',
 };
 
 export const VENUE_SHORT: Record<Venue, string> = {

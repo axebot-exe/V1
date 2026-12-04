@@ -18,7 +18,7 @@ const MARGIN_HINT: Record<QuoteAsset, string> = {
 };
 
 type Draft = { id?: string; label: string; pubkey: string; quote: QuoteAsset; triggerMargin: string; buySizeSol: string; maxCurveReserveSol: string; enabled: boolean };
-const blank: Draft = { label: '', pubkey: '', quote: 'SOL', triggerMargin: '0.02', buySizeSol: '2', maxCurveReserveSol: '60', enabled: true };
+const blank: Draft = { label: '', pubkey: '', quote: 'SOL', triggerMargin: '0.02', buySizeSol: '0.5', maxCurveReserveSol: '85', enabled: true };
 
 function validate(d: Draft, kols: Kol[]) {
   const e: Partial<Record<keyof Draft, string>> = {};

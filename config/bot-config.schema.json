@@ -68,7 +68,6 @@
           "type": "string"
         },
         "nonce_accounts": {
-          "minItems": 1,
           "maxItems": 32,
           "type": "array",
           "items": {
@@ -120,20 +119,18 @@
           "properties": {
             "kol_backrun": {
               "type": "boolean"
-            },
-            "pumpfun_create_snipe": {
-              "type": "boolean"
-            },
-            "generic_quote_snipe": {
-              "type": "boolean"
             }
           },
           "required": [
-            "kol_backrun",
-            "pumpfun_create_snipe",
-            "generic_quote_snipe"
+            "kol_backrun"
           ],
           "additionalProperties": false
+        },
+        "copy_ratio": {
+          "default": 0.7,
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 5
         },
         "default_buy_sol": {
           "type": "number",
@@ -186,6 +183,7 @@
           "additionalProperties": false
         },
         "generic_quote_mints": {
+          "default": [],
           "maxItems": 64,
           "type": "array",
           "items": {
@@ -195,6 +193,7 @@
       },
       "required": [
         "modes",
+        "copy_ratio",
         "default_buy_sol",
         "min_buy_sol",
         "max_buy_sol",
@@ -212,7 +211,133 @@
         "providers": {
           "type": "object",
           "properties": {
+            "astralane": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "endpoint_url": {
+                  "type": "string"
+                },
+                "tip_accounts": {
+                  "maxItems": 16,
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "min_tip_sol": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "max_tip_sol": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "fanout": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 32
+                }
+              },
+              "required": [
+                "enabled",
+                "endpoint_url",
+                "tip_accounts",
+                "min_tip_sol",
+                "max_tip_sol",
+                "fanout"
+              ],
+              "additionalProperties": false
+            },
+            "helius_sender": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "endpoint_url": {
+                  "type": "string"
+                },
+                "tip_accounts": {
+                  "maxItems": 16,
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "min_tip_sol": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "max_tip_sol": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "fanout": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 32
+                }
+              },
+              "required": [
+                "enabled",
+                "endpoint_url",
+                "tip_accounts",
+                "min_tip_sol",
+                "max_tip_sol",
+                "fanout"
+              ],
+              "additionalProperties": false
+            },
             "jito": {
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "endpoint_url": {
+                  "type": "string"
+                },
+                "tip_accounts": {
+                  "maxItems": 16,
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "min_tip_sol": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "max_tip_sol": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "fanout": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 32
+                }
+              },
+              "required": [
+                "enabled",
+                "endpoint_url",
+                "tip_accounts",
+                "min_tip_sol",
+                "max_tip_sol",
+                "fanout"
+              ],
+              "additionalProperties": false
+            },
+            "tpu": {
               "type": "object",
               "properties": {
                 "enabled": {
@@ -422,48 +547,6 @@
               ],
               "additionalProperties": false
             },
-            "astralane": {
-              "type": "object",
-              "properties": {
-                "enabled": {
-                  "type": "boolean"
-                },
-                "endpoint_url": {
-                  "type": "string"
-                },
-                "tip_accounts": {
-                  "maxItems": 16,
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                "min_tip_sol": {
-                  "type": "number",
-                  "minimum": 0,
-                  "maximum": 1
-                },
-                "max_tip_sol": {
-                  "type": "number",
-                  "minimum": 0,
-                  "maximum": 1
-                },
-                "fanout": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 32
-                }
-              },
-              "required": [
-                "enabled",
-                "endpoint_url",
-                "tip_accounts",
-                "min_tip_sol",
-                "max_tip_sol",
-                "fanout"
-              ],
-              "additionalProperties": false
-            },
             "glaive": {
               "type": "object",
               "properties": {
@@ -547,60 +630,19 @@
                 "fanout"
               ],
               "additionalProperties": false
-            },
-            "tpu": {
-              "type": "object",
-              "properties": {
-                "enabled": {
-                  "type": "boolean"
-                },
-                "endpoint_url": {
-                  "type": "string"
-                },
-                "tip_accounts": {
-                  "maxItems": 16,
-                  "type": "array",
-                  "items": {
-                    "type": "string"
-                  }
-                },
-                "min_tip_sol": {
-                  "type": "number",
-                  "minimum": 0,
-                  "maximum": 1
-                },
-                "max_tip_sol": {
-                  "type": "number",
-                  "minimum": 0,
-                  "maximum": 1
-                },
-                "fanout": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 32
-                }
-              },
-              "required": [
-                "enabled",
-                "endpoint_url",
-                "tip_accounts",
-                "min_tip_sol",
-                "max_tip_sol",
-                "fanout"
-              ],
-              "additionalProperties": false
             }
           },
           "required": [
+            "astralane",
+            "helius_sender",
             "jito",
+            "tpu",
             "nozomi",
             "stellium",
             "landx",
             "bloom",
-            "astralane",
             "glaive",
-            "fastlanes",
-            "tpu"
+            "fastlanes"
           ],
           "additionalProperties": false
         },
@@ -745,6 +787,24 @@
             }
           ]
         },
+        "fail_fast_sl_pct": {
+          "default": 8,
+          "type": "number",
+          "minimum": 0,
+          "maximum": 50
+        },
+        "time_stop_secs": {
+          "default": 45,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 600
+        },
+        "twap_drip_pct": {
+          "default": 15,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50
+        },
         "curve_floor": {
           "type": "object",
           "properties": {
@@ -792,6 +852,9 @@
         "ladder",
         "stop_loss_pct",
         "trailing_stop_pct",
+        "fail_fast_sl_pct",
+        "time_stop_secs",
+        "twap_drip_pct",
         "curve_floor",
         "sell_slot_ttl",
         "auto_close_account"

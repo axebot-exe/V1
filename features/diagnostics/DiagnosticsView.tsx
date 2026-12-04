@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { Activity, Check, RefreshCw, TriangleAlert, WifiOff } from '@/components/icons';
 import { Badge, Button, Card, CardHeader, EmptyState, PageHeader, Td, Th, cx } from '@/components/ui';
-import { SECRETS, validateConfig } from '@/lib/config/schema';
+import { SECRETS, normalizeConfig, validateConfig } from '@/lib/config/schema';
 import { fmtAgo, fmtClock } from '@/lib/format';
 import { API_URL, useTerminal } from '@/lib/store';
 
@@ -35,7 +35,7 @@ interface ClientError {
 type CheckStatus = 'ok' | 'warn' | 'bad';
 
 export function DiagnosticsView() {
-  const { state, simulateDrop, toast } = useTerminal();
+  const { state, auth, simulateDrop, toast } = useTerminal();
   const [running, setRunning] = useState(false);
   const [health, setHealth] = useState<HealthCheck | null>(null);
   const [audit, setAudit] = useState<AuditRow[]>([]);
@@ -92,11 +92,11 @@ export function DiagnosticsView() {
     setRunning(false);
   }, []);
 
-  useEffect(() => { void runDiagnostic(); }, [runDiagnostic]);
+  useEffect(() => { void runDiagnostic(); }, [runDiagnostic, auth.signedIn]);
 
   const configValidation = useMemo(() => {
     if (!state.config) return null;
-    const v = validateConfig(state.config.config);
+    const v = validateConfig(normalizeConfig(state.config.config));
     return v.ok ? [] : Object.entries(v.errors);
   }, [state.config]);
 
@@ -154,7 +154,9 @@ export function DiagnosticsView() {
     out.push({
       name: 'On-chain guards & mutex',
       status: engineOnline ? 'ok' : 'warn',
-      detail: 'Lighthouse Slot-TTL + KOL Balance Guard + CreateAccountWithSeed 8-hex mutex + Tip-at-End active',
+      detail: engineOnline
+        ? 'Lighthouse Slot-TTL + KOL Balance Guard + CreateAccountWithSeed 8-hex mutex + Tip-at-End active'
+        : 'Configured (Lighthouse Slot-TTL + KOL Balance Guard + 8-hex mutex + Tip-at-End) — waiting for whal-engine',
       href: '/settings#strategy',
     });
 
@@ -184,6 +186,7 @@ export function DiagnosticsView() {
     const nonces = state.config?.nonces ?? [];
     const readyNonces = nonces.filter((n) => n.status === 'ready').length;
     const keystoreOk = Boolean(state.config?.secrets['wallets.hot_wallet_keypair']?.set);
+    const targetNonces = cfg?.wallets.nonce_target_pool_size ?? 5;
     const solBal = state.balances.sol ?? 0;
     const quoteCount = state.inventory.filter((i) => i.amount > 0).length;
     const engineOnline = state.engineSource === 'bridge';
@@ -201,9 +204,9 @@ export function DiagnosticsView() {
         href: '/settings#network',
       },
       {
-        name: '2. Durable Nonce pool (8 / 8)',
-        status: (readyNonces >= 8 ? 'ok' : 'warn') as CheckStatus,
-        detail: `${readyNonces} / ${nonces.length} ready (target 8 / 8 for multi-lander burst nonces)`,
+        name: `2. Durable Nonce pool (${targetNonces} / ${targetNonces})`,
+        status: (readyNonces >= targetNonces ? 'ok' : 'warn') as CheckStatus,
+        detail: `${readyNonces} / ${nonces.length} ready (target ${targetNonces} / ${targetNonces} for multi-lander burst nonces)`,
         href: '/settings#wallets',
       },
       {

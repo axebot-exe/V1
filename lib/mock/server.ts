@@ -15,15 +15,16 @@ const VENUES: Venue[] = ['Pump.fun', 'PumpSwap', 'Raydium LaunchLab', 'Raydium C
 const WORDS = ['ORCA', 'KRILL', 'TIDE', 'REEF', 'KELP', 'FIN', 'BRINE', 'SQUID', 'PEARL', 'SHOAL', 'NARWHAL', 'GULL', 'SURF', 'DRIFT', 'ABYSS', 'CORAL', 'SPRAY', 'MANTA'];
 
 const LANDERS: { id: LanderId; name: string; weight: number; tip: [number, number] }[] = [
-  { id: 'nozomi', name: 'Temporal / Nozomi', weight: 0.22, tip: [0.001, 0.011] },
-  { id: 'stellium', name: 'Stellium', weight: 0.16, tip: [0.011, 0.011] },
-  { id: 'landx', name: 'LandX', weight: 0.14, tip: [0.011, 0.011] },
-  { id: 'bloom', name: 'Bloom / BlockRazor', weight: 0.12, tip: [0.0001, 0.07] },
-  { id: 'jito', name: 'Jito', weight: 0.12, tip: [0.0001, 0.01] },
-  { id: 'astralane', name: 'Astralane', weight: 0.07, tip: [0.0001, 0.0001] },
-  { id: 'glaive', name: 'Glaive', weight: 0.06, tip: [0.0001, 0.0011] },
-  { id: 'fastlanes', name: 'Speed / FastLanes', weight: 0.06, tip: [0.0001, 0.0001] },
-  { id: 'tpu', name: 'Direct TPU', weight: 0.05, tip: [0.002, 0.012] },
+  { id: 'astralane', name: 'Astralane', weight: 0.20, tip: [0.0011, 0.0011] },
+  { id: 'helius_sender', name: 'Helius Sender', weight: 0.18, tip: [0.001, 0.001] },
+  { id: 'jito', name: 'Jito', weight: 0.16, tip: [0.001, 0.001] },
+  { id: 'nozomi', name: 'Temporal / Nozomi', weight: 0.12, tip: [0.001, 0.011] },
+  { id: 'stellium', name: 'Stellium', weight: 0.08, tip: [0.011, 0.011] },
+  { id: 'landx', name: 'LandX', weight: 0.07, tip: [0.011, 0.011] },
+  { id: 'bloom', name: 'Bloom / BlockRazor', weight: 0.06, tip: [0.0001, 0.07] },
+  { id: 'glaive', name: 'Glaive', weight: 0.05, tip: [0.0001, 0.0011] },
+  { id: 'fastlanes', name: 'Speed / FastLanes', weight: 0.04, tip: [0.0001, 0.0001] },
+  { id: 'tpu', name: 'Direct TPU', weight: 0.04, tip: [0, 0] },
 ];
 
 const rnd = (a: number, b: number) => a + Math.random() * (b - a);

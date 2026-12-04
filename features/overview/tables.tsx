@@ -86,7 +86,7 @@ export function ClosedTab({ rows, unit }: { rows: ClosedPosition[]; unit: 'USD' 
   if (!rows.length) return <EmptyState icon={Recycle} title="No closed positions in this period">Try a longer period.</EmptyState>;
   const copy = async (c: ClosedPosition) => {
     const pnl = c.proceedsSol - c.entrySol;
-    try { await navigator.clipboard.writeText(`$${c.symbol} ${c.exitReason} ${fmtSol(pnl, 4, true)} SOL (${((pnl / c.entrySol) * 100).toFixed(1)}%)`); toast('Row copied', 'ok'); }
+    try { await navigator.clipboard.writeText(`$${c.symbol} ${c.exitReason} ${fmtSol(pnl, 4, true)} SOL (${(c.entrySol > 0 ? (pnl / c.entrySol) * 100 : 0).toFixed(1)}%)`); toast('Row copied', 'ok'); }
     catch { toast('Copy failed', 'error'); }
   };
   return (
@@ -95,7 +95,7 @@ export function ClosedTab({ rows, unit }: { rows: ClosedPosition[]; unit: 'USD' 
       <tbody>
         {rows.map((c) => {
           const pnl = c.proceedsSol - c.entrySol, pct = c.entrySol > 0 ? (pnl / c.entrySol) * 100 : 0, held = Math.max(0, (c.closedAt - c.openedAt) / 1000);
-          const deltaTone = c.slotDelta == null ? 'text-fg3' : c.slotDelta <= 1 ? 'text-ok' : c.slotDelta <= 3 ? 'text-warn' : 'text-bad';
+          const deltaTone = c.slotDelta == null ? 'text-muted' : c.slotDelta <= 1 ? 'text-emerald-400' : c.slotDelta <= 3 ? 'text-amber-300' : 'text-rose-400';
           return (
             <tr key={c.id} className="hover:bg-card">
               <RTd><TokenCell symbol={c.symbol} badge={VENUE_SHORT[c.venue]} mint={c.mint} ts={c.openedAt} image={c.image} sub={<>held {held < 60 ? `${Math.round(held)}s` : `${Math.round(held / 60)}m`} · {at(state, c.kolId)}</>} /></RTd>
@@ -115,7 +115,7 @@ export function ClosedTab({ rows, unit }: { rows: ClosedPosition[]; unit: 'USD' 
                 ) : c.buySlot ? (
                   <NumCell top={<span className="tabular-nums text-fg2">#{c.buySlot.toLocaleString()}</span>} />
                 ) : (
-                  <span className="text-fg3">—</span>
+                  <span className="text-muted">—</span>
                 )}
               </RTd>
               <RTd right className="hidden lg:table-cell"><NumCell top={`${fmtAgo(c.openedAt)} ago`} bottom={`closed ${fmtAgo(c.closedAt)} ago`} /></RTd>
@@ -153,7 +153,7 @@ export function SignalsTab({ rows }: { rows: FeedEvent[] }) {
               <RTd><TokenCell symbol={e.symbol} badge={e.kind === 'sell' ? 'SELL' : e.kind === 'launch' ? 'LAUNCH' : 'KOL BUY'} mint={e.mint} ts={e.ts} image={e.image} sub={<>{VENUE_SHORT[e.venue].toLowerCase()} · {at(state, e.kolId)}</>} /></RTd>
               <RTd right className="hidden md:table-cell"><NumCell top={e.kind === 'launch' && e.sizeSol > 100 ? `${fmtCompact(e.sizeSol)} quote` : `${fmtSol(e.sizeSol, e.kind === 'sell' ? 4 : 2)} SOL`} bottom={e.kind === 'sell' ? 'proceeds' : e.kind === 'launch' && e.sizeSol > 100 ? 'non-SOL quote' : 'buy size'} /></RTd>
               <RTd right className="hidden lg:table-cell"><NumCell top={e.fanout ? `${e.fanout} tx` : '—'} bottom={e.fanout ? (e.cuUsed && e.cuUsed !== 48_000 && e.cuUsed !== 2_500 ? `${fmtCompact(e.cuUsed)} CU` : 'dispatched') : 'not sent'} /></RTd>
-              <RTd className="hidden lg:table-cell"><div className="text-[0.95rem]">{e.winner ? <Link href="/execution" className="hover:text-accent hover:underline">{LANDER_NAME[e.winner]}</Link> : <span className="text-muted">—</span>}</div>{rev > 0 && <div className="text-[0.88rem] text-muted">{rev} reverted</div>}</RTd>
+              <RTd className="hidden lg:table-cell"><div className="text-[0.95rem]">{e.winner ? <Link href="/execution" className="hover:text-accent hover:underline">{LANDER_NAME[e.winner] ?? e.winner}</Link> : <span className="text-muted">—</span>}</div>{rev > 0 && <div className="text-[0.88rem] text-muted">{rev} reverted</div>}</RTd>
               <RTd className="hidden xl:table-cell">{rev > 0 && e.fanout && e.kind !== 'sell' ? <div className="w-40"><RevertBar r={e.reverts} total={e.fanout} /><div className="mt-1.5 truncate text-[0.75rem] text-muted tabular-nums">{REVERT_META.filter((m) => e.reverts[m.key]).map((m) => `${m.short} ${e.reverts[m.key]}`).join(' · ')}</div></div> : <span className="text-[0.88rem] text-muted">{e.note ?? (e.fanout ? 'accepted' : '—')}</span>}</RTd>
               <RTd><StatusChip tone={OUTCOME[e.outcome].tone}>{OUTCOME[e.outcome].label}</StatusChip></RTd>
               <RTd right className="hidden sm:table-cell"><NumCell top={`#${fmtSlot(e.slot)}`} bottom={fmtClock(e.ts)} /></RTd>

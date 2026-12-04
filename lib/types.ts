@@ -1,10 +1,10 @@
 // Domain types shared by the mock socket today and the live API in Step 2.
-import type { BotConfig, SecretStatus } from '@/lib/config/schema';
+import type { BotConfig, LanderKey, SecretStatus } from '@/lib/config/schema';
 
 export type EngineStatus = 'RUNNING' | 'PAUSED' | 'SHADOW' | 'KILLED';
 export type QuoteAsset = 'SOL' | 'WSOL' | 'USDC' | 'BONK';
 export type Venue = 'Pump.fun' | 'PumpSwap' | 'Raydium LaunchLab' | 'Raydium CPMM';
-export type LanderId = 'jito' | 'nozomi' | 'stellium' | 'landx' | 'bloom' | 'astralane' | 'glaive' | 'fastlanes' | 'tpu';
+export type LanderId = LanderKey;
 
 export interface ChainHealth {
   slot: number;

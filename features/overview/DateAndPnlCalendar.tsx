@@ -344,6 +344,7 @@ export function PnlCalendarButton({
   const daysInMonth = new Date(ym.y, ym.m + 1, 0).getDate();
   const firstDowMon = (new Date(ym.y, ym.m, 1).getDay() + 6) % 7; // 0=Mon..6=Sun
 
+  const nowY = now.getFullYear(), nowM = now.getMonth(), nowD = now.getDate();
   const daily = useMemo(() => {
     const map = new Map<number, { sol: number; usd: number; count: number }>();
     for (const c of filtered) {
@@ -357,23 +358,22 @@ export function PnlCalendarButton({
       map.set(day, cur);
     }
     // Fold live open positions into today's cell so the calendar stays 100% live and matches Overview Period PnL
-    const isCurrentMonth = now.getFullYear() === ym.y && now.getMonth() === ym.m;
+    const isCurrentMonth = nowY === ym.y && nowM === ym.m;
     if (isCurrentMonth && positions.length > 0) {
-      const today = now.getDate();
       for (const p of positions) {
         const isPaper = p.id.startsWith('paper_');
         if (mode === 'paper' ? !isPaper : isPaper) continue;
         const netSol = p.tokens * p.price + (p.proceedsSol ?? 0) - p.entrySol;
         const netUsd = netSol * solUsd;
-        const cur = map.get(today) ?? { sol: 0, usd: 0, count: 0 };
+        const cur = map.get(nowD) ?? { sol: 0, usd: 0, count: 0 };
         cur.sol += netSol;
         cur.usd += netUsd;
         cur.count += 1;
-        map.set(today, cur);
+        map.set(nowD, cur);
       }
     }
     return map;
-  }, [filtered, positions, mode, solUsd, ym, now]);
+  }, [filtered, positions, mode, solUsd, ym, nowY, nowM, nowD]);
 
   let winDays = 0, loseDays = 0, winSum = 0, loseSum = 0, monthTotal = 0;
   let bestDay: number | null = null;

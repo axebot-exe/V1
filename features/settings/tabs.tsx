@@ -6,7 +6,7 @@ import { Check, Lock, Plus, Power, RefreshCw, Trash2 } from '@/components/icons'
 import { Badge, Button, Modal, Toggle, cx } from '@/components/ui';
 import { useCommand, useTerminal } from '@/lib/store';
 import { fmtAgo, fmtSol, shortKey } from '@/lib/format';
-import { LANDER_IDS, LANDER_LABEL, SECRETS, type BotConfig, type LanderKey } from '@/lib/config/schema';
+import { DEFAULT_CONFIG, LANDER_IDS, LANDER_LABEL, SECRETS, type LanderKey } from '@/lib/config/schema';
 import { ListField, NumField, RestartTag, Section, SelectField, SlotRangeField, TextField, ToggleField, getAt, useForm } from './form';
 
 // ---------- secrets ----------
@@ -96,7 +96,7 @@ function NoncePool() {
           <li key={n.pubkey} className="flex items-center justify-between gap-2 rounded-xl border border-line bg-card px-3 py-2">
             <span className="num truncate text-xs" title={n.pubkey}>{shortKey(n.pubkey, 6)}</span>
             <span className="flex items-center gap-1.5">
-              {(n.status === 'in_use' || n.status === 'missing') && <Button size="sm" variant="ghost" disabled={busy} onClick={() => run({ type: 'nonce.advance', pubkey: n.pubkey }, 'Nonce advanced')}>Advance</Button>}
+              {(n.status === 'in_use' || n.status === 'missing') && <Button size="sm" variant="ghost" disabled={busy || !engineOnline} onClick={() => run({ type: 'nonce.advance', pubkey: n.pubkey }, 'Nonce advanced')}>Advance</Button>}
               <Badge tone={NONCE_TONE[n.status]}>{n.status.replace('_', ' ')}</Badge>
             </span>
           </li>
@@ -132,46 +132,25 @@ export function StrategyTab() {
   const { draft } = useForm();
   return (
     <div className="grid gap-5">
-      <Section title="Modes" desc="Each mode can be switched live.">
-        <ToggleField path="strategy.modes.kol_backrun" label="KOL copy-trade backrun" desc="Buy in the same slot after a watched wallet’s buy lands." />
-        <ToggleField path="strategy.modes.pumpfun_create_snipe" label="0-block Pump.fun CreateV2 snipe" desc="Buy in the creation slot of new Pump.fun tokens." />
-        <ToggleField path="strategy.modes.creator_buyback" label="0-block Creator / Dev buyback (Mode C)" desc="Backrun token creators and fee-sweeping dev wallets buying back into their own Pump.fun or PumpSwap tokens at Slot +0." />
-        <ToggleField path="strategy.modes.generic_quote_snipe" label="Generic-quote snipe" desc="Pools quoted in BONK, xStocks and other non-SOL mints." />
+      <Section title="Mode" desc="Pure 0-slot / 1-slot Pump.fun bonding-curve copy-trading (E2x1 architecture).">
+        <ToggleField path="strategy.modes.kol_backrun" label="Pump.fun watchlist copy-trading" desc="Mirror buys proportionally and exit 100% + closeAccount on watchlist sells." />
       </Section>
-      <Section title="Buy sizing & guards">
-        <NumField path="strategy.default_buy_sol" label="Default buy size" unit="SOL" />
-        <NumField path="strategy.min_buy_sol" label="Min buy size" unit="SOL" />
-        <NumField path="strategy.max_buy_sol" label="Max buy size" unit="SOL" />
-        <NumField path="strategy.max_curve_reserve_sol" label="Max bonding-curve reserve" unit="SOL" hint="Skip pools that already hold more than this." />
-        <NumField path="strategy.slippage_bps" label="Buy slippage" unit="bps" hint={`${(draft.strategy.slippage_bps / 100 || 0).toFixed(2)}%`} />
-        <NumField path="strategy.default_kol_margin_sol" label="Default KOL balance-drop margin" unit="SOL" hint="Default 0.02 SOL. Per-wallet values on the watchlist override it." />
-        <SlotRangeField path="strategy.buy_slot_ttl" label="Buy slot TTL" hint="KOL backruns are locked to strict Slot +0; Track B launches use +0 to max (default +0 to +2)." />
-        <NumField path="strategy.launch_gates.mode_c_min_real_sol" label="Mode C min real SOL" unit="SOL" hint="Minimum Pump.fun curve real_sol_reserves before dispatching a Mode C buy (default 3.0 SOL, >=6x exit floor)." />
-        <NumField path="strategy.launch_gates.mint_loss_cooldown_secs" label="Per-mint loss cooldown" unit="s" hint="Blocks re-entering any mint after a loss, SL, Liquidity floor, or Time-stop exit (default 900s = 15m). Persists across restarts." />
+      <Section title="Proportional buy sizing & slippage">
+        <NumField path="strategy.copy_ratio" label="Copy ratio" unit="x" hint="Fraction of copied wallet spend to mirror (default 0.70x)." />
+        <NumField path="strategy.min_buy_sol" label="Min buy size (floor)" unit="SOL" hint="Default 0.20 SOL." />
+        <NumField path="strategy.max_buy_sol" label="Max buy size (cap)" unit="SOL" hint="Default 1.01 SOL." />
+        <NumField path="strategy.default_buy_sol" label="Fallback buy size" unit="SOL" hint="Used when copied spend cannot be decoded from opaque router data." />
+        <NumField path="strategy.slippage_bps" label="Buy slippage buffer" unit="bps" hint={`${(draft.strategy.slippage_bps / 100 || 0).toFixed(2)}% (E2x1 uses 20%–38%)`} />
       </Section>
-      <Section title="Track A1 & Track B Launch Velocity / Cabal Gates" desc="Track A1 (non-SOL quote launches with liquid PumpSwap route / allowed quote mint) and Track A2 (allowlisted creators) fire at true Slot +0. Standard SOL launches use Track B (1–10s cabal + velocity gate).">
-        <NumField path="strategy.launch_gates.max_dev_buy_sol" label="Max dev buy" unit="SOL" hint="Rejects heavy dev-bundled traps (default 2.5 SOL). Farm-bot 0.98–1.03 SOL band is always skipped." />
-        <NumField path="strategy.launch_gates.max_same_slot_buyers" label="Max same-slot buyers (cabal cap)" unit="buyers" hint="Rejects Jito cabal bundles with >= this many buyers in create_slot/+1 (default 3)." />
-        <NumField path="strategy.launch_gates.min_organic_buyers" label="Min organic buyers" unit="buyers" hint="Unique post-bundle buyers required before firing (default 5)." />
-        <NumField path="strategy.launch_gates.min_organic_net_sol" label="Min organic net inflow" unit="SOL" hint="Net organic SOL inflow required within 10s (default 3.0 SOL)." />
-        <NumField path="strategy.launch_gates.max_real_sol" label="Max real SOL at trigger" unit="SOL" hint="Skip if curve already ran past this depth (default 30 SOL)." />
-        <ListField path="strategy.launch_gates.allowlisted_creators" label="Track A2 allowlisted creators (Slot +0)" hint="Trusted deployer pubkeys that bypass Track B velocity gates and fire at Slot +0. One per line." rows={3} />
-      </Section>
-      {draft.strategy.modes.generic_quote_snipe && (
-        <Section title="Generic-quote mints">
-          <ListField path="strategy.generic_quote_mints" label="Allowed quote mints" hint="BONK, xStock and other quote-asset mint addresses. One per line." />
-        </Section>
-      )}
     </div>
   );
 }
-
 // ---------- 4. landers ----------
 function ProviderCard({ id }: { id: LanderKey }) {
   const f = useForm();
   const [open, setOpen] = useState(false);
   const base = `landers.providers.${id}`;
-  const p = f.draft.landers.providers[id];
+  const p = f.draft.landers.providers[id] ?? DEFAULT_CONFIG.landers.providers[id];
   const errs = Object.keys(f.errors).filter((k) => k.startsWith(base + '.')).length;
   return (
     <div className={cx('rounded-xl border bg-card', errs ? 'border-rose-400/40' : 'border-line')}>
@@ -198,8 +177,8 @@ function ProviderCard({ id }: { id: LanderKey }) {
 
 export function LandersTab() {
   const f = useForm();
-  const on = LANDER_IDS.filter((id) => f.draft.landers.providers[id].enabled);
-  const fan = on.reduce((a, id) => a + f.draft.landers.providers[id].fanout, 0);
+  const on = LANDER_IDS.filter((id) => f.draft.landers.providers[id]?.enabled);
+  const fan = on.reduce((a, id) => a + (f.draft.landers.providers[id]?.fanout ?? 0), 0);
   return (
     <div className="grid gap-5">
       <Section title="Providers" error={f.errors['landers.providers']}
@@ -218,53 +197,18 @@ export function LandersTab() {
 }
 
 // ---------- 5. exits ----------
-function Ladder() {
-  const f = useForm();
-  const steps = f.draft.exits.ladder;
-  const setSteps = (next: BotConfig['exits']['ladder']) => f.set('exits.ladder', next);
-  return (
-    <Section title="Staged take-profit ladder" error={f.errors['exits.ladder']} desc="Each step sells a share of what is left when its trigger hits."
-      actions={<Button size="sm" icon={Plus} disabled={f.disabled || steps.length >= 8} onClick={() => setSteps([...steps, { sell_pct: 100, trigger: { kind: 'time_secs', value: 1800 } }])}>Add step</Button>}>
-      <ol className="grid gap-2 sm:col-span-2 xl:col-span-3">
-        {steps.length === 0 && <li className="text-sm text-muted">No ladder steps. Positions exit only by stop, trailing stop or manual sell.</li>}
-        {steps.map((s, i) => (
-          <li key={i} className="grid grid-cols-[auto_1fr_auto] items-start gap-3 rounded-xl border border-line bg-card p-3 sm:grid-cols-[auto_8rem_11rem_13rem_1fr]">
-            <span className="num mt-2 w-6 text-sm text-muted">{i + 1}.</span>
-            <NumField path={`exits.ladder[${i}].sell_pct`} label="Sell" unit="%" />
-            <div className="flex flex-col gap-1.5">
-              <label className="text-[0.8rem] font-medium text-fg2" htmlFor={`trig-${i}`}>Trigger</label>
-              <select id={`trig-${i}`} value={s.trigger.kind} disabled={f.disabled}
-                onChange={(e) => f.set(`exits.ladder[${i}].trigger`, e.target.value === 'pnl_multiple' ? { kind: 'pnl_multiple', value: 2 } : { kind: 'time_secs', value: 1800 })}
-                className="h-9 rounded-[0.65rem] border border-line2 bg-card px-2.5 text-sm outline-none focus:border-accent">
-                <option value="pnl_multiple">PnL multiple</option><option value="time_secs">Time held</option>
-              </select>
-            </div>
-            <NumField path={`exits.ladder[${i}].trigger.value`} label={s.trigger.kind === 'pnl_multiple' ? 'At' : 'After'} unit={s.trigger.kind === 'pnl_multiple' ? '× entry' : 's'} />
-            <Button size="sm" variant="ghost" icon={Trash2} aria-label={`Remove step ${i + 1}`} className="mt-6 justify-self-end hover:text-rose-300" onClick={() => setSteps(steps.filter((_, j) => j !== i))} />
-          </li>
-        ))}
-      </ol>
-    </Section>
-  );
-}
-
 export function ExitsTab() {
   return (
     <div className="grid gap-5">
-      <Section title="Instant take-profit" desc="Clip sold in the same slot as the buy, priced on-chain as a share of the live balance.">
-        <NumField path="exits.instant_tp_pct" label="Same-slot TP clip" unit="%" hint="Default 25%. 0 turns it off." />
-      </Section>
-      <Ladder />
-      <Section title="Risk controls">
-        <NumField path="exits.stop_loss_pct" label="Hard stop-loss" unit="% below entry" nullable />
-        <NumField path="exits.fail_fast_sl_pct" label="Fail-fast stop-loss (3–12s)" unit="% below entry" hint="Exits early dumps within 3–12s before hard SL. Default 8%. 0 disables." />
-        <NumField path="exits.time_stop_secs" label="Dead-token time-stop" unit="s" hint="Exits flat/dead launches that never hit +18% (default 45s). 0 disables." />
-        <NumField path="exits.twap_drip_pct" label="Exponential TWAP drip" unit="% / 2s" hint="Clips remaining balance every 2s on >=0.5 SOL runners above +25%, keeping >42% moonbag (default 15%). 0 disables." />
-        <NumField path="exits.trailing_stop_pct" label="Trailing stop" unit="% from peak" nullable />
-        <SlotRangeField path="exits.sell_slot_ttl" label="Sell slot TTL" hint="Lighthouse slot assertion on sells. Default +7 to +9." />
-        <ToggleField path="exits.curve_floor.enabled" label="Bonding-curve reserve floor check" desc="Lighthouse assertion on real_sol_reserves before selling." />
-        <NumField path="exits.curve_floor.min_real_sol_reserves_sol" label="Min real_sol_reserves" unit="SOL" />
+      <Section
+        title="Pure mirror-sell exits (E2x1)"
+        desc="Positions exit 100% immediately when any tracked watchlist wallet sells the mint, or via manual panic sell on Overview."
+      >
+        <div className="rounded-xl border border-sky-400/25 bg-sky-400/8 px-4 py-3 text-xs text-sky-200 sm:col-span-2 xl:col-span-3">
+          <strong className="font-semibold text-sky-100">Event-driven mirror exits only:</strong> The E2x1 engine does not run TP/SL, TWAP drip, time-stop, or staged ladder polling. Every open position is closed 100% on watchlist sell detection or manual panic sell.
+        </div>
         <ToggleField path="exits.auto_close_account" label="Auto CloseAccount on full exit" desc="Reclaims ≈0.00204 SOL rent per closed token account." />
+        <SlotRangeField path="exits.sell_slot_ttl" label="Sell slot TTL" hint="Lighthouse slot assertion on sells. Default +7 to +9." />
       </Section>
     </div>
   );

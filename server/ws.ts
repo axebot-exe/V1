@@ -28,11 +28,11 @@ export function attachTelemetry(env: Env, db: Db, cp: ControlPlane, isAllowed: (
       if (c.exp * 1000 < now || (c.jti && db.isRevoked(c.jti))) { c.ws.close(4401, 'Session ended'); continue; }
       if (c.events !== '*' && !c.events.has(e.type)) continue;
       if (c.ws.bufferedAmount > MAX_BUFFER && DROPPABLE.includes(e.type)) continue;
-      c.ws.send(data);
+      try { c.ws.send(data); } catch { /* socket closing */ }
     }
   });
 
-  const ping = setInterval(() => { for (const c of clients) if (c.ws.readyState === WebSocket.OPEN) c.ws.ping(); }, 20_000);
+  const ping = setInterval(() => { for (const c of clients) if (c.ws.readyState === WebSocket.OPEN) { try { c.ws.ping(); } catch { /* ignore */ } } }, 20_000);
   ping.unref();
 
   function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, ip: string) {

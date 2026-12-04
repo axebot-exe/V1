@@ -6,7 +6,7 @@ import { Button, Modal, Skeleton, cx } from '@/components/ui';
 import { useTerminal } from '@/lib/store';
 import { fmtAgo } from '@/lib/format';
 import {
-  diffConfig, exportConfig, importConfig, validateConfig, type BotConfig, type ConfigChange, type FieldErrors, type SectionKey,
+  diffConfig, exportConfig, importConfig, normalizeConfig, validateConfig, type BotConfig, type ConfigChange, type FieldErrors, type SectionKey,
 } from '@/lib/config/schema';
 import type { ConfigApplyResult } from '@/lib/types';
 import { FormProvider, setAt } from './form';
@@ -19,7 +19,7 @@ const TABS: { key: SettingsTabKey; label: string; render: () => ReactNode }[] = 
   { key: 'wallets', label: 'Wallets & Nonce Pool', render: () => <WalletsTab /> },
   { key: 'strategy', label: 'Strategy & Buy Guards', render: () => <StrategyTab /> },
   { key: 'landers', label: 'Multi-Lander & Fees', render: () => <LandersTab /> },
-  { key: 'exits', label: 'Exit Ladder & Risk', render: () => <ExitsTab /> },
+  { key: 'exits', label: 'Mirror Exits', render: () => <ExitsTab /> },
   { key: 'treasury', label: 'Treasury Auto-Sweep', render: () => <TreasuryTab /> },
   { key: 'security', label: 'Security', render: () => <SecurityTab /> },
 ];
@@ -93,14 +93,16 @@ export function SettingsView() {
     }
   }, []);
 
+  const baseConfig = useMemo(() => (cs ? normalizeConfig(cs.config) : null), [cs]);
+
   // Follow the engine's config while there are no local edits.
   const dirtyRef = useRef(false);
   useEffect(() => {
-    if (!cs) return;
-    if (!draft || !dirtyRef.current) { setDraft(structuredClone(cs.config)); setBase(cs.version); }
+    if (!cs || !baseConfig) return;
+    if (!draft || !dirtyRef.current) { setDraft(structuredClone(baseConfig)); setBase(cs.version); }
   }, [cs?.version]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const changes = useMemo(() => (cs && draft ? diffConfig(cs.config, draft) : []), [cs, draft]);
+  const changes = useMemo(() => (baseConfig && draft ? diffConfig(baseConfig, draft) : []), [baseConfig, draft]);
   dirtyRef.current = changes.length > 0;
   const errors = useMemo<FieldErrors>(() => {
     if (!draft) return {};
@@ -127,7 +129,7 @@ export function SettingsView() {
     );
   }
 
-  const discard = () => { setDraft(structuredClone(cs.config)); setBase(cs.version); setServerErrors({}); setConflict(null); };
+  const discard = () => { if (!baseConfig) return; setDraft(structuredClone(baseConfig)); setBase(cs.version); setServerErrors({}); setConflict(null); };
 
   const save = async () => {
     setSaving(true);
@@ -144,7 +146,7 @@ export function SettingsView() {
   };
 
   const doExport = () => {
-    const url = URL.createObjectURL(new Blob([exportConfig(cs.config)], { type: 'application/json' }));
+    const url = URL.createObjectURL(new Blob([exportConfig(baseConfig ?? normalizeConfig(cs.config))], { type: 'application/json' }));
     Object.assign(document.createElement('a'), { href: url, download: `whal-config-v${cs.version}.json` }).click();
     URL.revokeObjectURL(url);
     toast('Exported saved config (secrets stripped)', 'ok');

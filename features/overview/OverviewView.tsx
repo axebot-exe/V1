@@ -146,7 +146,7 @@ export function OverviewView() {
     positions: {
       title: 'Active positions',
       meta: <><span><b className="font-semibold text-fg">{open.length}</b> open</span><Sep /><span>Value <b className="font-semibold tabular-nums text-fg">{fmtUsd(openValue * px)}</b></span><Sep /><span>Unrealized <b className={cx('font-semibold tabular-nums', tone(unrealSol))}>{fmtUsd(unrealSol * px, true)}</b> <span className="tabular-nums">({fmtSol(unrealSol, 2, true)} SOL)</span></span></>,
-      action: engineOnline ? undefined : <span className="text-[0.84rem] font-medium text-warn">Engine offline</span>,
+      action: engineOnline ? undefined : <span className="text-[0.84rem] font-medium text-amber-300">Engine offline</span>,
     },
     closed: {
       title: 'Closed positions',
@@ -170,7 +170,7 @@ export function OverviewView() {
         <div>
           <h1 className="text-[2.25rem] font-bold leading-tight tracking-tight">Overview</h1>
           <p className="mt-1 text-[0.95rem] text-fg2">
-            {dateStr} · <Link href="/watchlist" className="hover:text-fg hover:underline">Watching {enabled} KOL{enabled === 1 ? '' : 's'}</Link>
+            <span suppressHydrationWarning>{dateStr}</span> · <Link href="/watchlist" className="hover:text-fg hover:underline">Watching {enabled} KOL{enabled === 1 ? '' : 's'}</Link>
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
