@@ -217,6 +217,7 @@ export class SolanaLiveFeed {
   private seenPumpCreateSigs = new Set<string>();
   private nextRpcSubReqId = 100;
   private seenKolSigs = new Set<string>();
+  private seenBuySigs = new Set<string>();
   private creatorLaunches = new Map<string, number[]>();
   private ruggedCreators = new Set<string>();
   private liveCreators = new Map<string, string>();
@@ -1353,8 +1354,9 @@ export class SolanaLiveFeed {
 
     try {
       let tx = await fetchTx();
-      if (!tx) {
-        await new Promise((res) => setTimeout(res, 500));
+      for (const delayMs of [250, 450, 700, 1100]) {
+        if (tx) break;
+        await new Promise((res) => setTimeout(res, delayMs));
         tx = await fetchTx();
       }
       if (!tx?.meta || tx.meta.err !== null) return;
@@ -1419,7 +1421,8 @@ export class SolanaLiveFeed {
       if (!boughtMint || boughtTokens <= 0) return;
 
       const kol = this.cp.snapshot().kols.find((k) => k.enabled && k.pubkey === kolPubkey);
-      if (!kol || solSpent < kol.triggerMargin) return;
+      if (!kol) return;
+      if (solSpent > 0 && solSpent < kol.triggerMargin) return;
 
       const allKolIx = [
         ...(tx.transaction?.message?.instructions ?? []),
@@ -1483,8 +1486,12 @@ export class SolanaLiveFeed {
     const cfg = this.cp.configState().config;
     if (!cfg.strategy.modes.kol_backrun || !msg.mint || !msg.traderPublicKey) return;
     if (msg.signature) {
-      if (this.seenKolSigs.has(msg.signature) && !msg.venueOverride) return;
-      this.markKolSigSeen(msg.signature);
+      if (this.seenBuySigs.has(msg.signature)) return;
+      this.seenBuySigs.add(msg.signature);
+      if (this.seenBuySigs.size > 500) {
+        const first = this.seenBuySigs.values().next().value;
+        if (first) this.seenBuySigs.delete(first);
+      }
     }
     const kol = this.cp.listKolsCached().find((k) => k.enabled && k.pubkey === msg.traderPublicKey);
     if (!kol) return;
@@ -1547,7 +1554,7 @@ export class SolanaLiveFeed {
       if (ev.venue !== 'Pump.fun' && ev.venue !== 'PumpSwap') return;
       if (ev.venue === 'PumpSwap' && (!msg.dexAccounts || msg.dexAccounts.length < 17)) return;
       const realOpen = this.cp.openPositions().filter((p) => !p.id.startsWith('paper_'));
-      if (realOpen.length >= 5 || realOpen.some((p) => p.mint === msg.mint)) return;
+      if (realOpen.length >= 12) return;
       if (this.solBalance > 0 && this.solBalance <= 0.11) return;
       const maxAffordable = this.solBalance > 0.11 ? +(this.solBalance - 0.06).toFixed(4) : kol.buySizeSol;
       const liveBuySol = Math.max(0.05, Math.min(kol.buySizeSol, maxAffordable));
