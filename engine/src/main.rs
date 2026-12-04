@@ -685,16 +685,26 @@ async fn connect_bridge_once(
                                 let pct = cmd.get("pct").and_then(|v| v.as_u64()).unwrap_or(100).clamp(1, 100);
                                 let close_on_full = cmd.get("closeAccount").and_then(|v| v.as_bool()).unwrap_or(true);
                                 let is_paper_sell = cmd.get("paper").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let kol_id_filter = cmd.get("kolId").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
                                 match pubkey_from_bs58(mint_str) {
                                     Ok(mint_pk) if is_paper_sell => {
-                                        if ctx.shadow_trader.manual_sell(mint_pk, pct as u8) {
+                                        if ctx.shadow_trader.manual_sell_for_kol(mint_pk, kol_id_filter, pct as u8) {
                                             (true, None)
                                         } else {
-                                            (false, Some("No open shadow position for mint".into()))
+                                            (false, Some("No open shadow position for mint/kol".into()))
                                         }
                                     }
                                     Ok(mint_pk) => {
-                                        let positions = ctx.exit_engine.get_positions_by_mint(&mint_pk);
+                                        let positions: Vec<_> = ctx
+                                            .exit_engine
+                                            .get_positions_by_mint(&mint_pk)
+                                            .into_iter()
+                                            .filter(|p| {
+                                                kol_id_filter
+                                                    .map(|kid| p.kol_id.as_deref() == Some(kid))
+                                                    .unwrap_or(true)
+                                            })
+                                            .collect();
                                         if positions.is_empty() {
                                             (false, Some(format!("No open position for mint {mint_str}")))
                                         } else {

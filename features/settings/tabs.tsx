@@ -204,7 +204,7 @@ export function ExitsTab() {
     <div className="grid gap-5">
       <Section
         title="Pure mirror-sell exits (E2x1)"
-        desc="Positions exit 100% immediately when any tracked watchlist wallet sells the mint, or via manual panic sell on Overview."
+        desc="Positions exit 100% immediately when their triggering watchlist wallet sells the mint (isolated per-KOL ephemeral accounts), or via manual panic sell on Overview."
       >
         <div className="rounded-xl border border-sky-400/25 bg-sky-400/8 px-4 py-3 text-xs text-sky-200 sm:col-span-2 xl:col-span-3 space-y-1">
           <div><strong className="font-semibold text-sky-100">Event-driven E2x1 mirror exits (zero Lighthouse TTL):</strong> No TP/SL, TWAP, or staged ladders. Every open ephemeral account dumps 100% with <code className="text-sky-100">min_sol_output = 0</code> on watchlist sell detection.</div>

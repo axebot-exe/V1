@@ -261,11 +261,27 @@ impl ShadowTrader {
         let _ = self.close_shadow_position(ata, "Mirror watchlist exit");
     }
 
-    pub fn manual_sell(&self, mint: PubkeyBytes, _pct: u8) -> bool {
+    pub fn manual_sell(&self, mint: PubkeyBytes, pct: u8) -> bool {
+        self.manual_sell_for_kol(mint, None, pct)
+    }
+
+    /// Closes shadow positions on `mint`, optionally scoped to a single `kol_id`
+    /// so cross-KOL mirror sells on the same mint never close another wallet's runner.
+    pub fn manual_sell_for_kol(&self, mint: PubkeyBytes, kol_id: Option<&str>, _pct: u8) -> bool {
         let positions = self.exits.get_positions_by_mint(&mint);
+        let reason = if kol_id.is_some() {
+            "Mirror watchlist exit"
+        } else {
+            "Manual paper sell"
+        };
         let mut closed_any = false;
         for pos in positions {
-            if self.close_shadow_position(pos.bot_token_account, "Manual paper sell") {
+            if let Some(target_kol) = kol_id {
+                if pos.kol_id.as_deref() != Some(target_kol) {
+                    continue;
+                }
+            }
+            if self.close_shadow_position(pos.bot_token_account, reason) {
                 closed_any = true;
             }
         }

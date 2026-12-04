@@ -515,9 +515,14 @@ export class SolanaLiveFeed {
           }
           if (this.watchedKolKeys.has(msg.traderPublicKey)) {
             const kol = this.cp.listKolsCached().find((k) => k.pubkey === msg.traderPublicKey);
-            if (kol && heldPos.kolId === kol.id) {
-              this.cp.dispatchLiveMirrorSell(msg.mint, kol.label);
-              return;
+            if (kol) {
+              const matchingPos = this.cp.openPositions().find(
+                (p) => (wantPaper ? p.id.startsWith('paper_') : !p.id.startsWith('paper_')) && p.mint === msg.mint && p.kolId === kol.id,
+              );
+              if (matchingPos) {
+                this.cp.dispatchLiveMirrorSell(msg.mint, kol.label, kol.id);
+                return;
+              }
             }
           }
         }
@@ -1393,7 +1398,7 @@ export class SolanaLiveFeed {
                 (p) => (wantPaper ? p.id.startsWith('paper_') : !p.id.startsWith('paper_')) && p.mint === mint && p.kolId === kolForExit.id,
               );
               if (heldPos) {
-                this.cp.dispatchLiveMirrorSell(mint, kolForExit.label);
+                this.cp.dispatchLiveMirrorSell(mint, kolForExit.label, kolForExit.id);
               }
             }
           }

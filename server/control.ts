@@ -219,12 +219,13 @@ export class ControlPlane extends EventEmitter {
   }
 
   /** Forwards a 100% mirror-exit sell over the bridge when a watched KOL dumps a held token (live or SHADOW). */
-  dispatchLiveMirrorSell(mint: string, kolLabel: string) {
+  dispatchLiveMirrorSell(mint: string, kolLabel: string, kolId?: string) {
     if ((this.engineStatus !== 'RUNNING' && this.engineStatus !== 'SHADOW') || this.engineSource !== 'bridge') return;
     const isPaper = this.engineStatus === 'SHADOW';
-    this.recentMirrorSells.set(mint, { label: kolLabel, ts: Date.now() });
-    console.log(`[control] Mirroring KOL sell (${kolLabel}) -> forcing 100% ${isPaper ? 'shadow' : 'live'} exit for ${mint.slice(0, 8)}...`);
-    void this.engine.command({ type: 'sell', mint, pct: 100, paper: isPaper }).catch((e) => {
+    const key = kolId ? `${mint}:${kolId}` : mint;
+    this.recentMirrorSells.set(key, { label: kolLabel, ts: Date.now() });
+    console.log(`[control] Mirroring KOL sell (${kolLabel}${kolId ? `/${kolId}` : ''}) -> forcing 100% ${isPaper ? 'shadow' : 'live'} exit for ${mint.slice(0, 8)}...`);
+    void this.engine.command({ type: 'sell', mint, pct: 100, paper: isPaper, kolId }).catch((e) => {
       console.warn(`[control] mirror sell failed for ${mint.slice(0, 8)}: ${(e as Error).message}`);
     });
   }
@@ -400,8 +401,9 @@ export class ControlPlane extends EventEmitter {
             : (r.balances.solUsd || this.liveBalances.solUsd || 0),
           exitReason: (() => {
             const rawReason = c.exitReason || c.reason || 'Mirror watchlist exit';
-            const rec = this.recentMirrorSells.get(mint);
-            if (rawReason === 'Manual paper sell' && rec && Date.now() - rec.ts < 15_000) {
+            const kolKey = (c.kolId ?? prevPos?.kolId) ? `${mint}:${c.kolId ?? prevPos?.kolId}` : mint;
+            const rec = this.recentMirrorSells.get(kolKey) ?? this.recentMirrorSells.get(mint);
+            if ((rawReason === 'Manual paper sell' || rawReason === 'Mirror watchlist exit') && rec && Date.now() - rec.ts < 15_000) {
               return `Mirror KOL sell (${rec.label})`;
             }
             return rawReason;
