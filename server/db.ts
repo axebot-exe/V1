@@ -144,10 +144,22 @@ export class Db {
 
   // ---------- positions / sweeps ----------
   insertClosed(c: ClosedPosition) {
+    const now = Date.now();
     this.raw.prepare(`INSERT OR IGNORE INTO closed_positions (id, mint, symbol, venue, kol_id, opened_at, closed_at, entry_sol, proceeds_sol, sol_usd, exit_reason, buy_slot, slot_delta)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      c.id, c.mint, c.symbol, c.venue, c.kolId, c.openedAt, c.closedAt, c.entrySol, c.proceedsSol, c.solUsd, c.exitReason,
-      c.buySlot ?? null, c.slotDelta ?? null,
+      c.id || `cl_${now}`,
+      c.mint || '',
+      c.symbol || (c.mint ? c.mint.slice(0, 5) : 'TOKEN'),
+      c.venue || 'Pump.fun',
+      c.kolId ?? null,
+      Number.isFinite(c.openedAt) ? c.openedAt : now,
+      Number.isFinite(c.closedAt) ? c.closedAt : now,
+      Number.isFinite(c.entrySol) ? c.entrySol : 0,
+      Number.isFinite(c.proceedsSol) ? c.proceedsSol : 0,
+      Number.isFinite(c.solUsd) ? c.solUsd : 0,
+      c.exitReason || 'Mirror exit',
+      c.buySlot ?? null,
+      c.slotDelta ?? null,
     );
   }
   updateClosedSlot(id: string, buySlot: number, slotDelta: number | null) {

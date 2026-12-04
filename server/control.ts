@@ -361,16 +361,46 @@ export class ControlPlane extends EventEmitter {
     if (!rt) { if (e.type !== 'nonces') this.rt = this.engine.runtime(); if (!this.rt) return; }
     const r = this.rt!;
     if ((e as { type: string }).type === 'paper_positions_updated') {
-      const rawEv = e as unknown as { ts: number; positions: Position[]; closed?: ClosedPosition & { exitSol?: number } };
-      if (rawEv.closed) {
-        if (typeof rawEv.closed.proceedsSol !== 'number' && typeof rawEv.closed.exitSol === 'number') {
-          rawEv.closed.proceedsSol = rawEv.closed.exitSol;
-        }
-        if (rawEv.closed.id && !rawEv.closed.id.startsWith('cl_paper_')) {
-          rawEv.closed.id = rawEv.closed.id.startsWith('paper_') ? `cl_${rawEv.closed.id}` : `cl_paper_${rawEv.closed.id}`;
-        }
+      const rawEv = e as unknown as {
+        ts: number;
+        positions: Position[];
+        closed?: Partial<ClosedPosition> & { exitSol?: number; reason?: string };
+      };
+      let normalizedClosed: ClosedPosition | undefined;
+      if (rawEv.closed && rawEv.closed.mint) {
+        const c = rawEv.closed;
+        const prevPos = r.positions.find((p) => p.mint === c.mint && p.id.startsWith('paper_'));
+        const closedAt = typeof c.closedAt === 'number' && Number.isFinite(c.closedAt) ? c.closedAt : Date.now();
+        const openedAt = typeof c.openedAt === 'number' && Number.isFinite(c.openedAt)
+          ? c.openedAt
+          : (prevPos?.openedAt ?? closedAt);
+        const rawId = c.id || `paper_${c.mint.slice(0, 12)}_${closedAt}`;
+        const id = rawId.startsWith('cl_paper_')
+          ? rawId
+          : rawId.startsWith('paper_')
+            ? `cl_${rawId}`
+            : `cl_paper_${rawId}`;
+        normalizedClosed = {
+          id,
+          mint: c.mint,
+          symbol: c.symbol || prevPos?.symbol || c.mint.slice(0, 5),
+          venue: (c.venue || prevPos?.venue || 'Pump.fun') as ClosedPosition['venue'],
+          kolId: c.kolId ?? prevPos?.kolId ?? null,
+          openedAt,
+          closedAt,
+          entrySol: typeof c.entrySol === 'number' && Number.isFinite(c.entrySol) ? c.entrySol : (prevPos?.entrySol ?? 0),
+          proceedsSol: typeof c.proceedsSol === 'number' && Number.isFinite(c.proceedsSol)
+            ? c.proceedsSol
+            : (typeof c.exitSol === 'number' && Number.isFinite(c.exitSol) ? c.exitSol : 0),
+          solUsd: typeof c.solUsd === 'number' && Number.isFinite(c.solUsd) && c.solUsd > 0
+            ? c.solUsd
+            : (r.balances.solUsd || this.liveBalances.solUsd || 0),
+          exitReason: c.exitReason || c.reason || 'Mirror watchlist exit',
+          buySlot: c.buySlot ?? prevPos?.openedSlot ?? null,
+          slotDelta: c.slotDelta ?? null,
+        };
       }
-      e = { type: 'position_updated', ts: rawEv.ts, positions: rawEv.positions, closed: rawEv.closed, paper: true } as AdapterEvent;
+      e = { type: 'position_updated', ts: rawEv.ts, positions: rawEv.positions ?? [], closed: normalizedClosed, paper: true } as AdapterEvent;
     }
     switch (e.type) {
       case 'nonces': {
