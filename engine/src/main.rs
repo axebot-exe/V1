@@ -198,6 +198,7 @@ fn apply_bridge_config(
     executor: &ExecutorService,
     detector: &SignalDetector,
     shadow_trader: &whal_engine::safety::ShadowTrader,
+    sweeper: &TreasurySweeper,
     signer: Option<Arc<HotWalletSigner>>,
     outbound_tx: &broadcast::Sender<Value>,
     rpc_url: &str,
@@ -206,6 +207,23 @@ fn apply_bridge_config(
     let cfg = cmd.get("config").unwrap_or(cmd);
     let effective_rpc = resolve_effective_rpc_url(cfg, rpc_url);
     shadow_trader.set_rpc_url(effective_rpc.clone());
+
+    // Hot-reload native SOL -> USDC Treasury Auto-Sweep from control-plane config
+    if let Some(tr) = cfg.get("treasury") {
+        let sweep_enabled = tr.get("sweep_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+        let threshold_sol = tr.get("trigger_wsol_threshold").and_then(|v| v.as_f64()).unwrap_or(50.0);
+        let clip_sol = tr.get("clip_wsol").and_then(|v| v.as_f64()).unwrap_or(10.0);
+        let slip_bps = tr.get("slippage_bps").and_then(|v| v.as_u64()).unwrap_or(30) as u16;
+        let max_fee = tr.get("max_priority_fee_lamports").and_then(|v| v.as_u64()).unwrap_or(25_000);
+        sweeper.update_config(
+            sweep_enabled,
+            (threshold_sol.max(1.0) * 1_000_000_000.0) as u64,
+            (clip_sol.max(0.1) * 1_000_000_000.0) as u64,
+            slip_bps,
+            max_fee,
+            effective_rpc.clone(),
+        );
+    }
     let hot_wallet = cfg
         .pointer("/wallets/hot_wallet_pubkey")
         .and_then(|v| v.as_str())
@@ -432,6 +450,7 @@ struct BridgeContext {
     executor: Arc<ExecutorService>,
     exit_engine: Arc<ExitEngine>,
     shadow_trader: Arc<whal_engine::safety::ShadowTrader>,
+    sweeper: Arc<TreasurySweeper>,
     breakers: Arc<SafetyCircuitBreakers>,
     watchlist: WatchlistCache,
     detector: Arc<SignalDetector>,
@@ -573,6 +592,7 @@ async fn connect_bridge_once(
                                     &ctx.executor,
                                     &ctx.detector,
                                     &ctx.shadow_trader,
+                                    &ctx.sweeper,
                                     ctx.signer.clone(),
                                     &ctx.outbound_tx,
                                     &ctx.rpc_url,
@@ -1237,14 +1257,14 @@ async fn main() {
     sweeper_cfg.wsol_vault_ata = env_pubkey("WHAL_WSOL_VAULT_ATA");
     sweeper_cfg.hot_wallet_bs58 = signer.as_ref().map(|s| s.pubkey_bs58()).unwrap_or_default();
     sweeper_cfg.rpc_url = rpc_url.clone();
-    sweeper_cfg.enabled = signer.is_some() && sweeper_cfg.wsol_vault_ata != [0u8; 32];
+    sweeper_cfg.enabled = signer.is_some() && !sweeper_cfg.hot_wallet_bs58.is_empty();
     let sweeper = Arc::new(TreasurySweeper::with_signer(
         sweeper_cfg,
         ingest.balances.clone(),
         sweep_tx,
         signer.clone(),
     ));
-    let _sweep_handle = sweeper.spawn();
+    let _sweep_handle = sweeper.clone().spawn();
 
     let sweep_out = outbound_tx.clone();
     tokio::spawn(async move {
@@ -1325,6 +1345,7 @@ async fn main() {
         executor,
         exit_engine,
         shadow_trader,
+        sweeper,
         breakers,
         watchlist: ingest.watchlist.clone(),
         detector: ingest.detector.clone(),

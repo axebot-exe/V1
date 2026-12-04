@@ -222,10 +222,10 @@ export function TreasuryTab() {
   const on = draft.treasury.sweep_enabled;
   return (
     <div className="grid gap-5">
-      <Section title="WSOL → USDC auto-sweep" desc="Moves trading profit out of the WSOL vault in fixed clips.">
+      <Section title="Native SOL → USDC auto-sweep" desc="Sweeps excess native SOL profit above your hot-wallet threshold to USDC via Jupiter V6 (auto-wraps SOL in 1 tx).">
         <ToggleField path="treasury.sweep_enabled" label="Enable auto-sweep" />
-        <NumField path="treasury.trigger_wsol_threshold" label="Sweep when WSOL vault above" unit="WSOL" />
-        <NumField path="treasury.clip_wsol" label="Clip size" unit="WSOL" hint="Default 20.0 WSOL per sweep." />
+        <NumField path="treasury.trigger_wsol_threshold" label="Sweep when native SOL above" unit="SOL" hint="Aligned with Max hot-wallet balance (default 50 SOL)." />
+        <NumField path="treasury.clip_wsol" label="Clip size" unit="SOL" hint="Default 10.0 SOL per sweep." />
         <TextField path="treasury.target_mint" label="Target mint" mono hint="USDC by default." />
         <SelectField path="treasury.route" label="Route" options={[{ value: 'jupiter_v6', label: 'Jupiter V6 (incl. ZeroFi)' }]} />
         <NumField path="treasury.slippage_bps" label="Swap slippage" unit="bps" />

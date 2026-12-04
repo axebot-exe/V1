@@ -267,7 +267,7 @@ export const DEFAULT_CONFIG: BotConfig = {
     auto_close_account: true,
   },
   treasury: {
-    sweep_enabled: true, trigger_wsol_threshold: 140, clip_wsol: 20, target_mint: USDC_MINT,
+    sweep_enabled: true, trigger_wsol_threshold: 50, clip_wsol: 10, target_mint: USDC_MINT,
     route: 'jupiter_v6', slippage_bps: 30, max_priority_fee_lamports: 25_000,
   },
 };

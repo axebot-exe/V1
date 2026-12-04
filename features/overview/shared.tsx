@@ -39,7 +39,7 @@ function buildImageCandidates(image?: string, mint?: string): string[] {
   const add = (u?: string) => {
     if (!u) return;
     const trimmed = u.trim();
-    if (/^https?:\/\//i.test(trimmed) && !out.includes(trimmed)) out.push(trimmed);
+    if (/^https:\/\//i.test(trimmed) && !out.includes(trimmed)) out.push(trimmed);
   };
   if (image) {
     const raw = image.trim();
