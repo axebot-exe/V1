@@ -873,10 +873,7 @@ export class SolanaLiveFeed {
 
     // When Rust LocalShred bridge is connected, Rust Track A2 / Track B is the single source of truth
     // for Live signals — never flood Overview -> Live signals with raw unfiltered PumpPortal creates!
-    if (this.cp.engineSource !== 'bridge') {
-      this.cp.ingestExternalEvent({ type: 'kol_shred_detected', ts, slot, kolId: null, mint: ev.mint, symbol, venue: ev.venue });
-      this.cp.ingestExternalEvent({ type: 'burst_dispatched', ts, burst: ev }, msg.signature ?? null);
-    }
+    // Pure E2x1 KOL copy-trading: never emit or execute raw LAUNCH snipe signals in Live signals.
     const cfg = this.cp.configState().config;
     const withinCurve = !msg.vSolInBondingCurve || msg.vSolInBondingCurve <= cfg.strategy.max_curve_reserve_sol;
     // Selective quality launch filter: 0.5–5.0 SOL dev buy sweet spot + non-empty metadata (name, symbol, uri)

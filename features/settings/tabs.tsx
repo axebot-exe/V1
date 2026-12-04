@@ -186,6 +186,9 @@ export function LandersTab() {
         <div className="grid gap-2.5 sm:col-span-2 xl:col-span-3">{LANDER_IDS.map((id) => <ProviderCard key={id} id={id} />)}</div>
       </Section>
       <Section title="Transaction config" desc="E2x1 native Solana v0 (0 ALTs, 100k CU) applied to every burst.">
+        <div className="rounded-xl border border-emerald-400/25 bg-emerald-400/8 px-4 py-3 text-xs text-emerald-200 sm:col-span-2 xl:col-span-3">
+          <strong className="font-semibold text-emerald-100">Asymmetric E2x1 Channel Fees Active:</strong> Direct SWQoS buys automatically scale to <span className="num">12M</span> µL/CU (0.001205 SOL) standard / <span className="num">20.1M</span> µL/CU (0.002015 SOL) high-urgency with 0 tip. Tipped relays (Astralane 0.0011, Helius Sender 0.001, Jito 0.001) use <span className="num">1M</span> µL/CU (0.000105 SOL).
+        </div>
         <SelectField path="landers.tx.version" label="Transaction version" options={[{ value: 'v0', label: 'v0 (E2x1 native — 0 ALTs)' }, { value: 'v1', label: 'v1 (legacy compat)' }, { value: 'legacy', label: 'legacy' }]} />
         <NumField path="landers.tx.compute_unit_limit" label="computeUnitLimit" unit="CU" />
         <NumField path="landers.tx.loaded_accounts_data_size_limit" label="loadedAccountsDataSizeLimit" unit="bytes" />
@@ -204,11 +207,11 @@ export function ExitsTab() {
         title="Pure mirror-sell exits (E2x1)"
         desc="Positions exit 100% immediately when any tracked watchlist wallet sells the mint, or via manual panic sell on Overview."
       >
-        <div className="rounded-xl border border-sky-400/25 bg-sky-400/8 px-4 py-3 text-xs text-sky-200 sm:col-span-2 xl:col-span-3">
-          <strong className="font-semibold text-sky-100">Event-driven mirror exits only:</strong> The E2x1 engine does not run TP/SL, TWAP drip, time-stop, or staged ladder polling. Every open position is closed 100% on watchlist sell detection or manual panic sell.
+        <div className="rounded-xl border border-sky-400/25 bg-sky-400/8 px-4 py-3 text-xs text-sky-200 sm:col-span-2 xl:col-span-3 space-y-1">
+          <div><strong className="font-semibold text-sky-100">Event-driven E2x1 mirror exits (zero Lighthouse TTL):</strong> No TP/SL, TWAP, or staged ladders. Every open ephemeral account dumps 100% with <code className="text-sky-100">min_sol_output = 0</code> on watchlist sell detection.</div>
+          <div><strong className="font-semibold text-sky-100">Two Sell Modes (Tipped-Only — Astralane / Helius Sender / Jito):</strong> Normal exits share 1 durable nonce; 1-slot emergency flips (<code className="text-sky-100">sell_slot &lt;= opened_slot + 2</code>) omit <code className="text-sky-100">advanceNonce</code> and blast 3 recent-blockhash tipped copies simultaneously.</div>
         </div>
         <ToggleField path="exits.auto_close_account" label="Auto CloseAccount on full exit" desc="Reclaims 0.0021576 SOL rent per closed Token-2022 ephemeral account." />
-        <SlotRangeField path="exits.sell_slot_ttl" label="Emergency 1-slot flip window" hint="Sells within +2 slots fire 3-way non-nonce tipped blast; normal exits use durable nonce." />
       </Section>
     </div>
   );
