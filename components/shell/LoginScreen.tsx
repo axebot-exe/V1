@@ -24,7 +24,7 @@ export function LoginScreen() {
         <div className="flex flex-col items-center text-center">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/Banner.png" alt="Axe Bot" className="mb-5 size-11 rounded-xl bg-white object-contain p-1" />
-          <h1 className="text-2xl font-bold tracking-tight">Sign in to Whal Bot</h1>
+          <h1 className="text-2xl font-bold tracking-tight">Sign in to Axe Bot</h1>
           <p className="mt-1.5 text-sm text-fg2">Enter your operator token to continue.</p>
         </div>
         <label htmlFor="op-token" className="mt-6 block text-xs font-medium text-fg2">Operator token</label>

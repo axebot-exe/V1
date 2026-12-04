@@ -147,7 +147,7 @@ export function SettingsView() {
 
   const doExport = () => {
     const url = URL.createObjectURL(new Blob([exportConfig(baseConfig ?? normalizeConfig(cs.config))], { type: 'application/json' }));
-    Object.assign(document.createElement('a'), { href: url, download: `whal-config-v${cs.version}.json` }).click();
+    Object.assign(document.createElement('a'), { href: url, download: `axe-config-v${cs.version}.json` }).click();
     URL.revokeObjectURL(url);
     toast('Exported saved config (secrets stripped)', 'ok');
   };

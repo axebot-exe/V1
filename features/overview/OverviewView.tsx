@@ -136,7 +136,7 @@ export function OverviewView() {
     const rows = [['closed_at', 'symbol', 'mint', 'kol', 'venue', 'entry_sol', 'proceeds_sol', 'pnl_sol', 'exit']];
     for (const c of closedP) rows.push([new Date(c.closedAt).toISOString(), c.symbol, c.mint, state.kols.find((k) => k.id === c.kolId)?.label ?? 'launch', c.venue, c.entrySol.toFixed(4), c.proceedsSol.toFixed(4), (c.proceedsSol - c.entrySol).toFixed(4), c.exitReason]);
     const url = URL.createObjectURL(new Blob([rows.map((r) => r.map(csvCell).join(',')).join('\n')], { type: 'text/csv' }));
-    const a = Object.assign(document.createElement('a'), { href: url, download: `whal-closed-positions-${new Date().toISOString().slice(0, 10)}.csv` });
+    const a = Object.assign(document.createElement('a'), { href: url, download: `axe-closed-positions-${new Date().toISOString().slice(0, 10)}.csv` });
     a.click();
     URL.revokeObjectURL(url);
   };

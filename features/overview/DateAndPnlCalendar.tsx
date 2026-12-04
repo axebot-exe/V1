@@ -401,7 +401,7 @@ export function PnlCalendarButton({
       if (v) rows.push([`${ym.y}-${String(ym.m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`, String(v.count), v.sol.toFixed(4), v.usd.toFixed(2)]);
     }
     const url = URL.createObjectURL(new Blob([rows.map((r) => r.join(',')).join('\n')], { type: 'text/csv' }));
-    Object.assign(document.createElement('a'), { href: url, download: `whal-pnl-${ym.y}-${ym.m + 1}-${mode}.csv` }).click();
+    Object.assign(document.createElement('a'), { href: url, download: `axe-pnl-${ym.y}-${ym.m + 1}-${mode}.csv` }).click();
     URL.revokeObjectURL(url);
   };
 

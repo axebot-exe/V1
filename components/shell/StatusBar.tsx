@@ -477,10 +477,10 @@ export function TopBar() {
   return (
     <header className="sticky top-0 z-30 border-b border-line bg-black/85 backdrop-blur-xl">
       <div className="flex h-16 items-center gap-3 px-3 md:gap-4 md:px-7">
-        <Link href="/" className="flex shrink-0 items-center gap-2 text-[1.05rem]" aria-label="Whal Bot home">
+        <Link href="/" className="flex shrink-0 items-center gap-2 text-[1.05rem]" aria-label="Axe Bot home">
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/Banner.png" alt="Axe Bot" className="size-8 rounded-lg bg-white object-contain p-0.5 md:hidden" />
-          <span className="hidden md:inline"><b className="font-bold">Whal</b> <span className="text-fg2">Bot</span></span>
+          <span className="hidden md:inline"><b className="font-bold">Axe</b> <span className="text-fg2">Bot</span></span>
         </Link>
         <GlobalSearch />
         <div className="flex shrink-0 items-center gap-2.5">

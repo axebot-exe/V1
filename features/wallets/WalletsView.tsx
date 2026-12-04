@@ -765,7 +765,7 @@ export function WalletsView() {
         {!generated ? (
           <form className="space-y-4 text-sm" onSubmit={(e) => void handleGenerateWallet(e)}>
             <p className="text-fg2">
-              Creates a brand-new cryptographically secure <b className="text-fg">Ed25519 Solana keypair</b> compatible with Phantom, Solflare, and the Whal Bot engine.
+              Creates a brand-new cryptographically secure <b className="text-fg">Ed25519 Solana keypair</b> compatible with Phantom, Solflare, and the Axe Bot engine.
             </p>
             <div>
               <label htmlFor="gen-wallet-label" className="text-xs font-medium text-fg2">Wallet Label</label>

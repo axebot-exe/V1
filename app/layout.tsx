@@ -7,8 +7,8 @@ import './globals.css';
 const geist = Geist({ subsets: ['latin'], variable: '--font-geist', display: 'swap' });
 
 export const metadata: Metadata = {
-  title: { default: 'Whal Bot · Terminal', template: '%s · Whal Bot' },
-  description: 'Operator terminal for the Whal Bot engine.',
+  title: { default: 'Axe Bot · Terminal', template: '%s · Axe Bot' },
+  description: 'Operator terminal for the Axe Bot engine.',
   icons: { icon: '/Banner.png', shortcut: '/Banner.png', apple: '/Banner.png' },
   robots: { index: false, follow: false },
 };
