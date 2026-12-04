@@ -302,12 +302,18 @@ impl ShredStreamIngestor {
         if !exits.has_open_positions() {
             return;
         }
+        // Always allow mirror-exits for any signer that opened a currently held position,
+        // even if that KOL was later auto-paused/disabled by the circuit breaker (prevents orphaned positions).
+        let open_positions = exits.list_positions();
         let watchlist = self.detector.watchlist();
         let selling_wallets: Vec<PubkeyBytes> = tx
             .signers
             .iter()
             .copied()
-            .filter(|s| watchlist.contains_enabled(s))
+            .filter(|s| {
+                watchlist.contains_enabled(s)
+                    || open_positions.iter().any(|p| p.kol_wallet.as_ref() == Some(s))
+            })
             .collect();
         if selling_wallets.is_empty() {
             return;
@@ -330,7 +336,7 @@ impl ShredStreamIngestor {
                 && u64::from_le_bytes(ix.data[4..12].try_into().unwrap_or([0; 8])) >= 50_000_000
         });
 
-        for pos in exits.list_positions() {
+        for pos in open_positions {
             // Only close positions opened by the selling wallet (so pyramided positions from other wallets stay open).
             if let Some(ref opener) = pos.kol_wallet {
                 if !selling_wallets.contains(opener) {

@@ -197,6 +197,7 @@ fn apply_bridge_config(
     cmd: &Value,
     executor: &ExecutorService,
     detector: &SignalDetector,
+    shadow_trader: &whal_engine::safety::ShadowTrader,
     signer: Option<Arc<HotWalletSigner>>,
     outbound_tx: &broadcast::Sender<Value>,
     rpc_url: &str,
@@ -204,6 +205,7 @@ fn apply_bridge_config(
 ) {
     let cfg = cmd.get("config").unwrap_or(cmd);
     let effective_rpc = resolve_effective_rpc_url(cfg, rpc_url);
+    shadow_trader.set_rpc_url(effective_rpc.clone());
     let hot_wallet = cfg
         .pointer("/wallets/hot_wallet_pubkey")
         .and_then(|v| v.as_str())
@@ -570,6 +572,7 @@ async fn connect_bridge_once(
                                     &cmd,
                                     &ctx.executor,
                                     &ctx.detector,
+                                    &ctx.shadow_trader,
                                     ctx.signer.clone(),
                                     &ctx.outbound_tx,
                                     &ctx.rpc_url,
@@ -916,6 +919,7 @@ async fn main() {
     let shadow_exits = Arc::new(ExitEngine::new());
     let shadow_trader = Arc::new(whal_engine::safety::ShadowTrader::new(
         shadow_exits.clone(),
+        ingest.curves.clone(),
         rpc_url.clone(),
         outbound_tx.clone(),
         ingest.shredstream.clone(),

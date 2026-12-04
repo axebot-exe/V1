@@ -1249,7 +1249,9 @@ export class SolanaLiveFeed {
   }
 
   private syncKolSubscriptions() {
-    const kols = this.cp.snapshot().kols.filter((k) => k.enabled);
+    const snap = this.cp.snapshot();
+    const openKolIds = new Set(snap.positions.map((p) => p.kolId).filter((id): id is string => Boolean(id)));
+    const kols = snap.kols.filter((k) => k.enabled || openKolIds.has(k.id));
     const next = new Set(kols.map((k) => k.pubkey));
     this.watchedKolKeys = next;
 

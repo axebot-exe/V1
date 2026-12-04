@@ -1,12 +1,13 @@
 //! Isolated Rust-Native Shadow (Paper) Trader (`E2x1` Pump.fun copy-trading parity).
 //!
 //! Runs ONLY when `shadow_mode == true`, reusing the exact same LocalShred `TriggerEvent`s,
-//! `ExitEngine`, and 0-slot / 1-slot mirrored watchlist sell detector as Real SOL — with ZERO
-//! signing, ZERO transaction transmission, and ZERO shared state with the live `RUNNING` engine.
+//! `ExitEngine`, live Yellowstone Geyser `CurveCache`, and 0-slot / 1-slot mirrored watchlist sell
+//! detector as Real SOL — with ZERO signing, ZERO transaction transmission, and ZERO shared state
+//! with the live `RUNNING` engine.
 
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,11 +15,12 @@ use base64::Engine as _;
 use dashmap::DashMap;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::executor::{ExecutorRuntimeConfig, TOKEN_2022_PROGRAM_ID};
 use crate::exits::{ExitEngine, ManagedPosition};
 use crate::ingest::shredstream::ShredStreamIngestor;
+use crate::ingest::state::CurveCache;
 use crate::ingest::types::{PubkeyBytes, TriggerEvent, TriggerKind, Venue, WSOL_MINT};
 
 #[derive(Debug, Clone)]
@@ -30,11 +32,12 @@ struct ShadowPosMeta {
 
 pub struct ShadowTrader {
     exits: Arc<ExitEngine>,
+    curves: CurveCache,
     meta: DashMap<PubkeyBytes, ShadowPosMeta>,
     active: AtomicBool,
     next_id: AtomicU64,
     open_lock: Mutex<()>,
-    rpc_url: String,
+    rpc_url: RwLock<String>,
     http: reqwest::Client,
     outbound_tx: broadcast::Sender<Value>,
     shredstream: Arc<ShredStreamIngestor>,
@@ -78,25 +81,39 @@ fn parse_pumpfun_curve(buf: &[u8]) -> Option<(f64, u64, bool)> {
 impl ShadowTrader {
     pub fn new(
         exits: Arc<ExitEngine>,
+        curves: CurveCache,
         rpc_url: String,
         outbound_tx: broadcast::Sender<Value>,
         shredstream: Arc<ShredStreamIngestor>,
     ) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3))
             .build()
             .unwrap_or_default();
         Self {
             exits,
+            curves,
             meta: DashMap::new(),
             active: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             open_lock: Mutex::new(()),
-            rpc_url,
+            rpc_url: RwLock::new(rpc_url),
             http,
             outbound_tx,
             shredstream,
         }
+    }
+
+    pub fn set_rpc_url(&self, url: String) {
+        if !url.trim().is_empty() {
+            if let Ok(mut g) = self.rpc_url.write() {
+                *g = url;
+            }
+        }
+    }
+
+    fn current_rpc_url(&self) -> String {
+        self.rpc_url.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn exits(&self) -> Arc<ExitEngine> {
@@ -132,14 +149,29 @@ impl ShadowTrader {
         });
     }
 
-    async fn fetch_curve(&self, pool_pda: &PubkeyBytes) -> Option<(f64, u64, bool)> {
+    /// Reads live bonding-curve reserves from Yellowstone Geyser `CurveCache` first (0-RPC),
+    /// falling back to Helius HTTP RPC `getAccountInfo`.
+    async fn resolve_curve(&self, pool_pda: &PubkeyBytes) -> Option<(f64, u64, bool)> {
+        if let Some(c) = self.curves.get(pool_pda) {
+            if c.virtual_token_reserves > 0 && c.virtual_sol_reserves > 0 {
+                return Some((
+                    c.virtual_token_reserves as f64 / 1e6,
+                    c.virtual_sol_reserves,
+                    c.complete,
+                ));
+            }
+        }
+        let rpc = self.current_rpc_url();
+        if rpc.trim().is_empty() {
+            return None;
+        }
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "getAccountInfo",
             "params": [bs58_pk(pool_pda), { "encoding": "base64", "commitment": "processed" }]
         });
-        let resp = self.http.post(&self.rpc_url).json(&req).send().await.ok()?;
+        let resp = self.http.post(&rpc).json(&req).send().await.ok()?;
         let v = resp.json::<Value>().await.ok()?;
         let b64 = v.pointer("/result/value/data/0")?.as_str()?;
         let buf = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
@@ -156,11 +188,17 @@ impl ShadowTrader {
             } => (kol_id.clone(), *kol_wallet, *buy_size_lamports),
         };
         let entry_sol = buy_lamports as f64 / 1e9;
-        let (v_tok, v_sol, complete) = match self.fetch_curve(&trigger.pool_pda).await {
-            Some(c) => c,
-            None => (1_073_000_000.0, 30_000_000_000, false),
+        // Never fall back to a fake 30 SOL initial curve — if live reserves are unavailable, skip
+        // to prevent phantom +200% or frozen 0.0% Paper PnL.
+        let Some((v_tok, v_sol, complete)) = self.resolve_curve(&trigger.pool_pda).await else {
+            warn!(
+                mint = %bs58_pk(&trigger.mint),
+                pool = %bs58_pk(&trigger.pool_pda),
+                "Shadow BUY skipped: live bonding-curve reserves unavailable"
+            );
+            return;
         };
-        if complete || v_tok <= 0.0 {
+        if complete || v_tok <= 0.0 || v_sol == 0 {
             return;
         }
         let v_sol_f = v_sol as f64 / 1e9;
@@ -210,7 +248,7 @@ impl ShadowTrader {
         info!(
             mint = %mint_s,
             entry_sol = format!("{entry_sol:.4}"),
-            "Shadow copy-trade BUY opened"
+            "Shadow copy-trade BUY opened (live curve reserves)"
         );
         self.emit_paper_positions(None);
     }
@@ -241,7 +279,17 @@ impl ShadowTrader {
         let meta = self.meta.remove(&ata).map(|(_, m)| m);
         self.exits.remove_by_ata(&ata);
 
-        let cur_px = meta.as_ref().map(|m| m.last_price_sol).unwrap_or(0.0);
+        // Prefer live Yellowstone Geyser CurveCache spot price at exit (prevents stale -1.0% flat exits)
+        let live_px = self.curves.get(&pos.pool_or_curve).and_then(|c| {
+            if c.virtual_token_reserves > 0 && c.virtual_sol_reserves > 0 {
+                Some((c.virtual_sol_reserves as f64 / 1e9) / (c.virtual_token_reserves as f64 / 1e6))
+            } else {
+                None
+            }
+        });
+        let cur_px = live_px
+            .or_else(|| meta.as_ref().map(|m| m.last_price_sol))
+            .unwrap_or(0.0);
         let ui_tokens = pos.token_balance as f64 / 1e6;
         let proceeds = (ui_tokens * cur_px * 0.99).max(0.0);
         let pnl = proceeds - pos.entry_sol;
@@ -249,14 +297,17 @@ impl ShadowTrader {
         let ata_s = bs58_pk(&ata);
 
         let closed_rec = json!({
-            "id": format!("paper_{}", &ata_s[..ata_s.len().min(12)]),
+            "id": format!("cl_paper_{}", &ata_s[..ata_s.len().min(12)]),
             "mint": mint_s,
             "symbol": meta.as_ref().map(|m| m.symbol.clone()).unwrap_or_else(|| mint_s[..mint_s.len().min(5)].to_string()),
             "venue": pos.venue,
             "kolId": pos.kol_id,
+            "openedAt": pos.opened_at_secs * 1_000,
             "entrySol": pos.entry_sol,
+            "proceedsSol": proceeds,
             "exitSol": proceeds,
             "pnlSol": pnl,
+            "exitReason": reason,
             "reason": reason,
             "closedAt": now_ms(),
         });
@@ -310,9 +361,11 @@ impl ShadowTrader {
         }));
     }
 
-    /// Lightweight 1s curve mark-to-market updater for UI display in SHADOW mode (no auto TP/SL).
+    /// Batched 1.5s curve mark-to-market updater for UI display in SHADOW mode:
+    /// reads Yellowstone Geyser `CurveCache` first, then fetches any remaining curves in a
+    /// SINGLE `getMultipleAccounts` RPC call (zero per-position 429 rate limits).
     pub async fn run_monitor_loop(self: Arc<Self>) {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut ticker = tokio::time::interval(Duration::from_millis(1_500));
         loop {
             ticker.tick().await;
             if !self.active.load(Ordering::Relaxed) {
@@ -322,20 +375,64 @@ impl ShadowTrader {
             if open.is_empty() {
                 continue;
             }
+
+            let mut need_rpc: Vec<ManagedPosition> = Vec::new();
             for pos in open {
-                if let Some((v_tok, v_sol, complete)) = self.fetch_curve(&pos.pool_or_curve).await {
-                    if complete {
+                if let Some(c) = self.curves.get(&pos.pool_or_curve) {
+                    if c.complete {
                         self.close_shadow_position(pos.bot_token_account, "Curve graduated");
                         continue;
                     }
-                    if v_tok > 0.0 {
-                        let px = (v_sol as f64 / 1e9) / v_tok;
+                    if c.virtual_token_reserves > 0 && c.virtual_sol_reserves > 0 {
+                        let px = (c.virtual_sol_reserves as f64 / 1e9)
+                            / (c.virtual_token_reserves as f64 / 1e6);
                         if let Some(mut m) = self.meta.get_mut(&pos.bot_token_account) {
                             m.last_price_sol = px;
+                        }
+                        continue;
+                    }
+                }
+                need_rpc.push(pos);
+            }
+
+            if !need_rpc.is_empty() {
+                let rpc = self.current_rpc_url();
+                if !rpc.trim().is_empty() {
+                    let keys: Vec<String> = need_rpc.iter().map(|p| bs58_pk(&p.pool_or_curve)).collect();
+                    let body = json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "getMultipleAccounts",
+                        "params": [keys, { "encoding": "base64", "commitment": "processed" }]
+                    });
+                    if let Ok(resp) = self.http.post(&rpc).json(&body).send().await {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if let Some(arr) = val.pointer("/result/value").and_then(|v| v.as_array()) {
+                                for (pos, entry) in need_rpc.iter().zip(arr.iter()) {
+                                    let parsed = entry
+                                        .pointer("/data/0")
+                                        .and_then(|s| s.as_str())
+                                        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                                        .and_then(|buf| parse_pumpfun_curve(&buf));
+                                    if let Some((v_tok, v_sol, complete)) = parsed {
+                                        if complete {
+                                            self.close_shadow_position(pos.bot_token_account, "Curve graduated");
+                                            continue;
+                                        }
+                                        if v_tok > 0.0 && v_sol > 0 {
+                                            let px = (v_sol as f64 / 1e9) / v_tok;
+                                            if let Some(mut m) = self.meta.get_mut(&pos.bot_token_account) {
+                                                m.last_price_sol = px;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+
             self.emit_paper_positions(None);
         }
     }
