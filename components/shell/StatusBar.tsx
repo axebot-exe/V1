@@ -539,7 +539,7 @@ export function BottomBar() {
                 </>
               );
             }
-            const em = ENGINE_META[state.engine.status];
+            const em = ENGINE[state.engine.status];
             return (
               <>
                 <Dot tone={em.dot} />
