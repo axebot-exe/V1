@@ -522,8 +522,31 @@ export function BottomBar() {
       </div>
       <Link href="/diagnostics" className="flex shrink-0 items-center gap-3 hover:opacity-85" title="Open system diagnostics">
         <span className={item}>
-          <Dot tone={conn === 'open' ? 'ok' : conn === 'connecting' ? 'warn' : 'bad'} />
-          {conn === 'open' ? 'Connected' : conn === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
+          {(() => {
+            if (conn !== 'open') {
+              return (
+                <>
+                  <Dot tone={conn === 'connecting' ? 'warn' : 'bad'} />
+                  {conn === 'connecting' ? 'Connecting…' : 'Reconnecting…'}
+                </>
+              );
+            }
+            if (state.engineSource !== 'bridge') {
+              return (
+                <>
+                  <Dot tone="warn" />
+                  Engine offline
+                </>
+              );
+            }
+            const em = ENGINE_META[state.engine.status];
+            return (
+              <>
+                <Dot tone={em.dot} />
+                {em.label}
+              </>
+            );
+          })()}
         </span>
       </Link>
     </footer>
