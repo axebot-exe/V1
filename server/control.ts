@@ -296,7 +296,7 @@ export class ControlPlane extends EventEmitter {
     const freshRt = this.engine.runtime();
     if (freshRt) {
       if (restoredMode) {
-        freshRt.engine = { status: restoredMode, changedAt: Date.now() };
+        freshRt.engine = { ...freshRt.engine, status: restoredMode, changedAt: Date.now() };
       }
       if (prevPaperPositions.length > 0) {
         const liveOnly = freshRt.positions.filter((p) => !p.id.startsWith('paper_'));
