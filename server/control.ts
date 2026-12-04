@@ -60,6 +60,7 @@ export class ControlPlane extends EventEmitter {
   private burnSamples: [number, number][] = [];
   private tripped = new Set<Breaker>();
   private lastEngineSlotAt = 0;
+  private recentMirrorSells = new Map<string, { label: string; ts: number }>();
   private lastEngineBurstAt = 0;
   private launchSigs = new Map<string, string>();
   readonly startedAt = Date.now();
@@ -221,6 +222,7 @@ export class ControlPlane extends EventEmitter {
   dispatchLiveMirrorSell(mint: string, kolLabel: string) {
     if ((this.engineStatus !== 'RUNNING' && this.engineStatus !== 'SHADOW') || this.engineSource !== 'bridge') return;
     const isPaper = this.engineStatus === 'SHADOW';
+    this.recentMirrorSells.set(mint, { label: kolLabel, ts: Date.now() });
     console.log(`[control] Mirroring KOL sell (${kolLabel}) -> forcing 100% ${isPaper ? 'shadow' : 'live'} exit for ${mint.slice(0, 8)}...`);
     void this.engine.command({ type: 'sell', mint, pct: 100, paper: isPaper }).catch((e) => {
       console.warn(`[control] mirror sell failed for ${mint.slice(0, 8)}: ${(e as Error).message}`);
@@ -396,7 +398,14 @@ export class ControlPlane extends EventEmitter {
           solUsd: typeof c.solUsd === 'number' && Number.isFinite(c.solUsd) && c.solUsd > 0
             ? c.solUsd
             : (r.balances.solUsd || this.liveBalances.solUsd || 0),
-          exitReason: c.exitReason || c.reason || 'Mirror watchlist exit',
+          exitReason: (() => {
+            const rawReason = c.exitReason || c.reason || 'Mirror watchlist exit';
+            const rec = this.recentMirrorSells.get(mint);
+            if (rawReason === 'Manual paper sell' && rec && Date.now() - rec.ts < 15_000) {
+              return `Mirror KOL sell (${rec.label})`;
+            }
+            return rawReason;
+          })(),
           buySlot: c.buySlot ?? prevPos?.openedSlot ?? null,
           slotDelta: c.slotDelta ?? null,
         };
