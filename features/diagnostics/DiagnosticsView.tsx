@@ -152,11 +152,11 @@ export function DiagnosticsView() {
     });
 
     out.push({
-      name: 'On-chain guards & mutex',
+      name: 'E2x1 Native v0 Execution Stack',
       status: engineOnline ? 'ok' : 'warn',
       detail: engineOnline
-        ? 'Lighthouse Slot-TTL + KOL Balance Guard + CreateAccountWithSeed 8-hex mutex + Tip-at-End active'
-        : 'Configured (Lighthouse Slot-TTL + KOL Balance Guard + 8-hex mutex + Tip-at-End) — waiting for whal-engine',
+        ? 'Native v0 (0 ALTs) + 12-Nonce Dedupe + Ephemeral Token-2022 (6-byte hex) + 4-Way SWQoS Race active'
+        : 'Configured (Native v0 + 12-Nonce Dedupe + Ephemeral Token-2022 + 4-Way SWQoS) — waiting for engine',
       href: '/settings#strategy',
     });
 
@@ -185,10 +185,13 @@ export function DiagnosticsView() {
     const geyserTokenOk = Boolean(state.config?.secrets['network.geyser_token']?.set);
     const nonces = state.config?.nonces ?? [];
     const readyNonces = nonces.filter((n) => n.status === 'ready').length;
-    const keystoreOk = Boolean(state.config?.secrets['wallets.hot_wallet_keypair']?.set);
-    const targetNonces = cfg?.wallets.nonce_target_pool_size ?? 5;
+    const keystoreOk = Boolean(
+      state.config?.secrets['wallets.hot_wallet_keypair']?.set
+      || (state.engine as { signerLoaded?: boolean }).signerLoaded,
+    );
+    const targetNonces = cfg?.wallets.nonce_target_pool_size ?? 12;
     const solBal = state.balances.sol ?? 0;
-    const quoteCount = state.inventory.filter((i) => i.amount > 0).length;
+    const quoteCount = state.inventory.filter((i) => i.amount >= 0.001).length;
     const engineOnline = state.engineSource === 'bridge';
     const recentSlots = state.closed
       .filter((c) => !String(c.id).startsWith('cl_paper_') && typeof c.slotDelta === 'number')

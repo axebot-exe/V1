@@ -144,6 +144,53 @@ async fn run_metrics_server(bind: String, metrics: Arc<EngineMetrics>) {
     }
 }
 
+fn serialize_nonce_pool(pool: &NoncePool) -> Vec<Value> {
+    pool.snapshot()
+        .into_iter()
+        .map(|n| {
+            json!({
+                "pubkey": bs58::encode(&n.pubkey).into_string(),
+                "status": if n.ready { "ready" } else { "pending" },
+                "balanceSol": 0.0015,
+                "lastAdvancedSlot": 0
+            })
+        })
+        .collect()
+}
+
+fn emit_nonces_event(pool: &NoncePool, outbound_tx: &broadcast::Sender<Value>) {
+    let _ = outbound_tx.send(json!({
+        "type": "event",
+        "event": {
+            "type": "nonces",
+            "ts": now_ms(),
+            "nonces": serialize_nonce_pool(pool)
+        }
+    }));
+}
+
+fn resolve_effective_rpc_url(cfg: &Value, fallback_rpc: &str) -> String {
+    let mut url = cfg
+        .pointer("/network/rpc_primary_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("example-provider.com"))
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| fallback_rpc.to_string());
+    if let Some(api_key) = cfg
+        .pointer("/secrets/network.rpc_api_key")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if url.contains("helius-rpc.com") && !url.contains("api-key=") {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url = format!("{url}{sep}api-key={api_key}");
+        }
+    }
+    url
+}
+
 /// Parses a `config.apply` JSON payload from the control plane and hot-reloads
 /// `ExecutorService`, `NoncePool`, and `CopyTradeConfig`.
 fn apply_bridge_config(
@@ -151,10 +198,12 @@ fn apply_bridge_config(
     executor: &ExecutorService,
     detector: &SignalDetector,
     signer: Option<Arc<HotWalletSigner>>,
+    outbound_tx: &broadcast::Sender<Value>,
     rpc_url: &str,
     default_hot_wallet: PubkeyBytes,
 ) {
     let cfg = cmd.get("config").unwrap_or(cmd);
+    let effective_rpc = resolve_effective_rpc_url(cfg, rpc_url);
     let hot_wallet = cfg
         .pointer("/wallets/hot_wallet_pubkey")
         .and_then(|v| v.as_str())
@@ -195,21 +244,27 @@ fn apply_bridge_config(
         let count = configured_nonces.len();
         let pool = executor.nonce_pool();
         pool.replace(configured_nonces);
-        let rpc = rpc_url.to_string();
+        let rpc = effective_rpc.clone();
+        let out = outbound_tx.clone();
         tokio::spawn(async move {
             let http = reqwest::Client::new();
             let _ = pool.refresh_from_rpc(&http, &rpc).await;
+            emit_nonces_event(&pool, &out);
         });
         info!(count, "Updated durable nonce pool from control-plane config");
     } else if nonce_auto_create && hot_wallet != [0u8; 32] {
         let pool = executor.nonce_pool();
-        let rpc = rpc_url.to_string();
+        let rpc = effective_rpc.clone();
+        let out = outbound_tx.clone();
         tokio::spawn(async move {
             match pool
                 .ensure_seeded_nonces(&rpc, signer, hot_wallet, nonce_target, nonce_min_lamports)
                 .await
             {
-                Ok(ready) => info!(ready, target = nonce_target, "Deterministic durable nonce pool ready"),
+                Ok(ready) => {
+                    info!(ready, target = nonce_target, "Deterministic durable nonce pool ready");
+                    emit_nonces_event(&pool, &out);
+                }
                 Err(e) => warn!(error = %e, "Deterministic durable nonce auto-provisioning failed"),
             }
         });
@@ -426,12 +481,14 @@ async fn connect_bridge_once(
         .map(|s| s.clone())
         .unwrap_or_else(|_| "PAUSED".into());
     let started = now_ms();
-    let nonce_count = ctx.executor.nonce_pool().len();
+    let nonce_pool = ctx.executor.nonce_pool();
+    let nonce_count = nonce_pool.len();
+    let nonce_ready = nonce_pool.ready_count();
     let snapshot = json!({
         "type": "snapshot",
         "runtime": {
-            "engine": { "status": status, "changedAt": started },
-            "chain": { "slot": 0, "shredLatencyMs": 0, "nonces": { "ready": nonce_count, "total": nonce_count }, "ring": { "used": 0, "size": 64 } },
+            "engine": { "status": status, "changedAt": started, "signerLoaded": ctx.signer.is_some() },
+            "chain": { "slot": 0, "shredLatencyMs": 0, "nonces": { "ready": nonce_ready, "total": nonce_count }, "ring": { "used": 0, "size": 64 } },
             "balances": { "sol": 0.0, "wsol": 0.0, "usdc": 0.0, "solUsd": 0.0 },
             "feed": [],
             "positions": [],
@@ -442,7 +499,7 @@ async fn connect_bridge_once(
             "inventory": [],
             "rent": { "accountsClosed": 0, "reclaimedSol": 0.0, "openSeededAccounts": 0, "rentPerAccountSol": 0.0021576 },
             "session": { "startedAt": started, "bursts": 0, "fills": 0, "txSent": 0, "realizedSol": 0.0 },
-            "nonces": []
+            "nonces": serialize_nonce_pool(&nonce_pool)
         }
     });
     sink.send(Message::Text(snapshot.to_string().into()))
@@ -514,6 +571,7 @@ async fn connect_bridge_once(
                                     &ctx.executor,
                                     &ctx.detector,
                                     ctx.signer.clone(),
+                                    &ctx.outbound_tx,
                                     &ctx.rpc_url,
                                     ctx.default_hot_wallet,
                                 );
@@ -533,18 +591,27 @@ async fn connect_bridge_once(
                                 (true, None)
                             }
                             "nonce" => {
+                                let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("check").to_string();
+                                let req_count = cmd.get("count").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
                                 let pool = ctx.executor.nonce_pool();
                                 let rpc = ctx.rpc_url.clone();
                                 let signer = ctx.signer.clone();
+                                let out = ctx.outbound_tx.clone();
                                 let hot = ctx.executor.hot_wallet();
                                 let target_hot = if hot != [0u8; 32] { hot } else { ctx.default_hot_wallet };
                                 tokio::spawn(async move {
-                                    if pool.is_empty() && target_hot != [0u8; 32] {
-                                        let _ = pool.ensure_seeded_nonces(&rpc, signer, target_hot, 12, 1_500_000).await;
+                                    if (action == "create" || pool.is_empty()) && target_hot != [0u8; 32] {
+                                        let target = if action == "create" {
+                                            pool.len().saturating_add(req_count).clamp(1, 32)
+                                        } else {
+                                            req_count.clamp(1, 32)
+                                        };
+                                        let _ = pool.ensure_seeded_nonces(&rpc, signer, target_hot, target, 1_500_000).await;
                                     } else {
                                         let http = reqwest::Client::new();
                                         let _ = pool.refresh_from_rpc(&http, &rpc).await;
                                     }
+                                    emit_nonces_event(&pool, &out);
                                 });
                                 (true, None)
                             }
@@ -1183,8 +1250,14 @@ async fn main() {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(800));
         let mut last_sent = 0u64;
+        let mut last_nonce_state: (usize, usize) = (0, 0);
         loop {
             interval.tick().await;
+            let nonce_state = (slot_nonces.ready_count(), slot_nonces.len());
+            if nonce_state != last_nonce_state && nonce_state.1 > 0 {
+                last_nonce_state = nonce_state;
+                emit_nonces_event(&slot_nonces, &slot_out);
+            }
             let slot = shred_ref.latest_slot().max(geyser_ref.latest_slot());
             if slot > last_sent {
                 last_sent = slot;
@@ -1196,7 +1269,7 @@ async fn main() {
                         "chain": {
                             "slot": slot,
                             "shredLatencyMs": 0,
-                            "nonces": { "ready": slot_nonces.ready_count(), "total": slot_nonces.len() },
+                            "nonces": { "ready": nonce_state.0, "total": nonce_state.1 },
                             "ring": { "used": 0, "size": 64 }
                         }
                     }

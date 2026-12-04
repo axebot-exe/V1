@@ -248,9 +248,32 @@ export class ControlPlane extends EventEmitter {
     if (openedNew || closed) this.publish({ type: 'session_updated', ts: Date.now(), session: this.rt.session });
   }
 
+  /** Builds a bridge-only config payload with decrypted provider auth tokens injected (never persisted or exposed to HTTP). */
+  private buildEngineConfigPayload(base: BotConfig): Record<string, unknown> {
+    if (this.engine.source !== 'bridge') return base as unknown as Record<string, unknown>;
+    const cloned = structuredClone(base) as unknown as Record<string, unknown>;
+    const providers = (cloned.landers as { providers: Record<string, Record<string, unknown>> }).providers;
+    for (const id of Object.keys(providers)) {
+      if (id === 'tpu') continue;
+      try {
+        const tok = this.secrets.reveal(`landers.${id}.auth_token`).toString('utf8').trim();
+        if (tok) providers[id].auth_token = tok;
+      } catch { /* secret not set */ }
+    }
+    const secrets: Record<string, string> = {};
+    for (const sid of ['network.rpc_api_key', 'network.geyser_token', 'network.shredstream_token']) {
+      try {
+        const v = this.secrets.reveal(sid).toString('utf8').trim();
+        if (v) secrets[sid] = v;
+      } catch { /* secret not set */ }
+    }
+    cloned.secrets = secrets;
+    return cloned;
+  }
+
   /** Push persisted config and KOL rules to a (re)connected engine. */
   async syncEngine() {
-    await this.engine.command({ type: 'config.apply', version: this.cfg.version, config: this.cfg.config }).catch((e) => console.warn('[control] config sync failed:', e.message));
+    await this.engine.command({ type: 'config.apply', version: this.cfg.version, config: this.buildEngineConfigPayload(this.cfg.config) as unknown as BotConfig }).catch((e) => console.warn('[control] config sync failed:', e.message));
     this.db.clearPendingRestart();
     this.publish({ type: 'config_updated', ts: Date.now(), config: this.configState() });
     const rt = this.engine.runtime();
@@ -371,20 +394,31 @@ export class ControlPlane extends EventEmitter {
           }),
         ].slice(0, 200);
         this.db.insertBurst(e.burst, null);
-        // Update live lander telemetry counters when a real fan-out burst fills over the bridge.
-        if (e.burst.outcome === 'filled' && e.burst.fanout > 0 && r.landers.length) {
+        // Update live lander telemetry counters & hourly burn circuit breaker when a real fan-out burst lands over the bridge.
+        if (e.burst.outcome === 'filled' && e.burst.fanout > 0) {
+          if (r.landers.length === 0) r.landers = this.landersSnapshot(r);
           const enabledLanders = r.landers.filter((l) => l.enabled);
           const perLander = Math.max(1, Math.round(e.burst.fanout / Math.max(1, enabledLanders.length)));
           r.landers = r.landers.map((l) => {
             if (!l.enabled && l.id !== e.burst.winner) return l;
             const won = l.id === e.burst.winner ? 1 : 0;
+            const provCfg = this.cfg.config.landers.providers[l.id];
+            const tipAdd = won && provCfg ? Math.max(provCfg.min_tip_sol, provCfg.max_tip_sol) : 0;
             return {
               ...l,
               sent: l.sent + perLander,
               wins: l.wins + won,
               slotDeltaSum: l.slotDeltaSum,
+              tipPaidSol: +(l.tipPaidSol + tipAdd).toFixed(6),
             };
           });
+          const burn = r.landers.reduce((a, l) => a + l.tipPaidSol + l.revertCostSol, 0);
+          const now = Date.now();
+          this.burnSamples.push([now, burn]);
+          this.burnSamples = this.burnSamples.filter(([t]) => t >= now - 3_600_000);
+          const hour = burn - this.burnSamples[0][1];
+          const cap = this.cfg.config.landers.max_hourly_burn_sol;
+          if (hour > cap) this.trip('hourly_burn', `Gas + tip burn ${hour.toFixed(4)} SOL in the last hour exceeds the ${cap} SOL cap`);
           this.publish({ type: 'landers_updated', ts: e.ts, landers: r.landers });
         }
         break;
@@ -527,7 +561,7 @@ export class ControlPlane extends EventEmitter {
         r.sweeps = e.sweeps; r.inventory = e.inventory; r.rent = e.rent;
         for (const s of e.sweeps.slice(0, 5)) this.db.upsertSweep(s);
         break;
-      case 'engine_status': r.engine = { status: e.status, changedAt: e.ts, reason: e.reason }; break;
+      case 'engine_status': r.engine = { ...r.engine, status: e.status, changedAt: e.ts, reason: e.reason }; break;
       case 'kols_updated': {
         r.kols = e.kols;
         for (const k of e.kols) if (this.db.getKol(k.id)) this.db.updateKolStats(k);
@@ -762,7 +796,7 @@ export class ControlPlane extends EventEmitter {
     if (changes.length === 0) return { version: this.cfg.version, appliedLive: [], pendingRestart: this.db.pendingRestart() };
     const version = this.cfg.version + 1;
     if (this.rt) {
-      try { await this.engine.command({ type: 'config.apply', version, config: v.config }); }
+      try { await this.engine.command({ type: 'config.apply', version, config: this.buildEngineConfigPayload(v.config) as unknown as BotConfig }); }
       catch (e) {
         const err = e as EngineError & { fields?: FieldErrors };
         throw new HttpError(err.fields ? 400 : 502, `Engine rejected the config: ${err.message}`, err.fields ? { fields: err.fields } : {});
@@ -782,11 +816,17 @@ export class ControlPlane extends EventEmitter {
   setSecret(id: string, value: string, a: Actor) {
     this.secrets.setFromApi(id, value);
     this.db.audit({ ...a, action: 'secret.set', target: id, detail: null }); // never the value
+    if (this.rt) {
+      void this.engine.command({ type: 'config.apply', version: this.cfg.version, config: this.buildEngineConfigPayload(this.cfg.config) as unknown as BotConfig }).catch(() => {});
+    }
     this.publishConfig();
   }
   clearSecret(id: string, a: Actor) {
     this.secrets.clearFromApi(id);
     this.db.audit({ ...a, action: 'secret.clear', target: id, detail: null });
+    if (this.rt) {
+      void this.engine.command({ type: 'config.apply', version: this.cfg.version, config: this.buildEngineConfigPayload(this.cfg.config) as unknown as BotConfig }).catch(() => {});
+    }
     this.publishConfig();
   }
 

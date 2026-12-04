@@ -855,7 +855,7 @@ export class SolanaLiveFeed {
       kolId: null,
       mint: msg.mint,
       symbol,
-      image: normImg && /^https?:\/\//i.test(normImg) ? normImg : undefined,
+      image: normImg && SolanaLiveFeed.isSafeExternalHttpsUrl(normImg) ? normImg : undefined,
       venue: msg.pool === 'raydium' ? 'Raydium LaunchLab' : 'Pump.fun',
       sizeSol,
       fanout: 0,
@@ -1193,21 +1193,36 @@ export class SolanaLiveFeed {
     } catch { /* ignore transient RPC timeout */ }
   }
 
+  private static isSafeExternalHttpsUrl(raw: string): boolean {
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'https:') return false;
+      if (u.username || u.password) return false;
+      if (u.port && u.port !== '443') return false;
+      const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return false;
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(h) || h.includes(':')) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private async hydrateTokenImage(ev: FeedEvent, rawUri: string, sig: string | null) {
     const norm = (u: string) =>
       u.startsWith('ipfs://') ? `https://ipfs.io/ipfs/${u.slice(7)}` : u;
     const url = norm(rawUri.trim());
-    if (!/^https?:\/\//i.test(url)) return;
+    if (!SolanaLiveFeed.isSafeExternalHttpsUrl(url)) return;
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 3500);
-      const r = await fetch(url, { signal: ctrl.signal });
+      const r = await fetch(url, { signal: ctrl.signal, redirect: 'error' });
       clearTimeout(timer);
       if (!r.ok) return;
       const meta = await r.json() as { image?: string };
       if (typeof meta.image === 'string' && meta.image.trim()) {
         const imgUrl = norm(meta.image.trim());
-        if (/^https?:\/\//i.test(imgUrl)) {
+        if (SolanaLiveFeed.isSafeExternalHttpsUrl(imgUrl)) {
           this.cp.ingestExternalEvent(
             { type: 'burst_dispatched', ts: ev.ts, burst: { ...ev, image: imgUrl } },
             sig,
@@ -2021,7 +2036,7 @@ export class SolanaLiveFeed {
         sumSplMint('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'),
       ]);
       if (wsol !== null) this.wsolBalance = +wsol.toFixed(6);
-      if (usdc !== null) this.usdcBalance = +usdc.toFixed(2);
+      if (usdc !== null) this.usdcBalance = +usdc.toFixed(6);
 
       // Populate live SPL + Token-2022 quote inventory for Treasury & Inventory view
       const KNOWN_QUOTES: Array<{ mint: string; symbol: string; name: string; program: 'SPL' | 'Token-2022'; kind: 'xStock' | 'Stablecoin' | 'Meme' | 'Wrapped'; priceUsd: number }> = [

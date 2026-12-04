@@ -185,8 +185,8 @@ export function LandersTab() {
         desc={<>{on.length} enabled · total fan-out <span className={cx('num', fan > 128 ? 'text-rose-300' : 'text-fg')}>{fan}</span>/128 txs per opportunity. Only the winning transaction pays its tip.</>}>
         <div className="grid gap-2.5 sm:col-span-2 xl:col-span-3">{LANDER_IDS.map((id) => <ProviderCard key={id} id={id} />)}</div>
       </Section>
-      <Section title="Transaction config" desc="Solana v1 transactionConfig applied to every burst.">
-        <SelectField path="landers.tx.version" label="Transaction version" options={[{ value: 'v1', label: 'v1 (transactionConfig)' }, { value: 'v0', label: 'v0 (lookup tables)' }, { value: 'legacy', label: 'legacy' }]} />
+      <Section title="Transaction config" desc="E2x1 native Solana v0 (0 ALTs, 100k CU) applied to every burst.">
+        <SelectField path="landers.tx.version" label="Transaction version" options={[{ value: 'v0', label: 'v0 (E2x1 native — 0 ALTs)' }, { value: 'v1', label: 'v1 (legacy compat)' }, { value: 'legacy', label: 'legacy' }]} />
         <NumField path="landers.tx.compute_unit_limit" label="computeUnitLimit" unit="CU" />
         <NumField path="landers.tx.loaded_accounts_data_size_limit" label="loadedAccountsDataSizeLimit" unit="bytes" />
         <NumField path="landers.tx.priority_fee_lamports" label="priorityFee" unit="lamports" hint={`${fmtSol((f.draft.landers.tx.priority_fee_lamports || 0) / 1e9, 6)} SOL`} />
@@ -207,8 +207,8 @@ export function ExitsTab() {
         <div className="rounded-xl border border-sky-400/25 bg-sky-400/8 px-4 py-3 text-xs text-sky-200 sm:col-span-2 xl:col-span-3">
           <strong className="font-semibold text-sky-100">Event-driven mirror exits only:</strong> The E2x1 engine does not run TP/SL, TWAP drip, time-stop, or staged ladder polling. Every open position is closed 100% on watchlist sell detection or manual panic sell.
         </div>
-        <ToggleField path="exits.auto_close_account" label="Auto CloseAccount on full exit" desc="Reclaims ≈0.00204 SOL rent per closed token account." />
-        <SlotRangeField path="exits.sell_slot_ttl" label="Sell slot TTL" hint="Lighthouse slot assertion on sells. Default +7 to +9." />
+        <ToggleField path="exits.auto_close_account" label="Auto CloseAccount on full exit" desc="Reclaims 0.0021576 SOL rent per closed Token-2022 ephemeral account." />
+        <SlotRangeField path="exits.sell_slot_ttl" label="Emergency 1-slot flip window" hint="Sells within +2 slots fire 3-way non-nonce tipped blast; normal exits use durable nonce." />
       </Section>
     </div>
   );

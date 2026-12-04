@@ -285,8 +285,8 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
     });
   }
 
-  // Rule 4: KOL Engine zero live fills check
-  if (cfg.strategy.modes.kol_backrun && liveAll.kolTrades === 0) {
+  // Rule 4: KOL Engine zero live fills check (only when engine is actively RUNNING)
+  if (cfg.strategy.modes.kol_backrun && snap.engine?.status === 'RUNNING' && liveAll.kolTrades === 0) {
     findings.push({
       id: 'kol_zero_live',
       severity: 'warn',
@@ -294,7 +294,7 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
       impactScore: 9,
       title: `KOL Backrun has 0 live fills so far${paperAll.kolTrades > 0 ? ` (Paper: ${paperAll.kolNetSol >= 0 ? '+' : ''}${(paperAll.kolNetSol / paperAll.kolTrades).toFixed(3)} SOL/trade)` : ''}`,
       evidence: `Paper KOLs netted ${paperAll.kolNetSol >= 0 ? '+' : ''}${paperAll.kolNetSol} SOL across ${paperAll.kolTrades} trades, while Live has 0 KOL fills across ${kolAudit.length} enabled wallets.`,
-      action: 'Verify enabled KOLs are actively trading on Pump.fun/PumpSwap/FlashX during your active hours and add 3–5 active EU/Asia wallets.',
+      action: 'Verify enabled KOLs are actively trading on Pump.fun bonding curves during your active hours.',
     });
   }
 
@@ -308,10 +308,10 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
       category: 'Slot-0 Execution',
       impactScore: 8,
       title: `Verified Slot +0 hit rate: ${slot0Pct}% (${slotDistribution.slot0}/${measuredSlots} recent fills)`,
-      evidence: `Recent live fills: ${slotDistribution.slot0} at +0, ${slotDistribution.slot1} at +1, ${slotDistribution.slot2Plus} at +2+. Current buy_slot_ttl.max = ${cfg.strategy.buy_slot_ttl.max}.`,
+      evidence: `Recent live fills: ${slotDistribution.slot0} at +0, ${slotDistribution.slot1} at +1, ${slotDistribution.slot2Plus} at +2+.`,
       action: slot0Pct >= 70
-        ? 'Amsterdam LocalShred + 5 EU SWQoS landers are landing on target.'
-        : 'Lock buy_slot_ttl to { min: 0, max: 0 } to stop late +1/+2 fills.',
+        ? '4-way SWQoS stack (Astralane, Helius Sender, Jito, Direct SWQoS) is landing on target.'
+        : 'Check ShredStream/Geyser latency and durable nonce pool readiness (target 12/12).',
     });
   }
 
@@ -323,8 +323,8 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
       category: 'Exit Machine',
       impactScore: 8,
       title: `Live Avg Win (+${liveAll.avgWinPct}%) is compressed vs Paper (+${paperAll.avgWinPct}%)`,
-      evidence: `Live Avg Loss (${liveAll.avgLossPct}%) matches Paper (${paperAll.avgLossPct}%), so stop-losses are working — the gap is letting winning moonbags run.`,
-      action: 'Keep 45s flat time-stop + +18% Breakeven shield + >= 0.50 SOL TWAP gate active so winners ride to +60%–+300% instead of getting cut early.',
+      evidence: `Live Avg Loss (${liveAll.avgLossPct}%) matches Paper (${paperAll.avgLossPct}%) — gap is exit timing vs mirrored wallets.`,
+      action: 'Verify 100% mirror-sell exits + 1-slot emergency non-nonce blast are firing cleanly via tipped landers.',
     });
   }
 
@@ -344,7 +344,7 @@ export function buildObserverReport(cp: ControlPlane, db: Db): ObserverReport {
   findings.sort((a, b) => b.impactScore - a.impactScore);
 
   const lines = [
-    `WHAL BOT LIVE QUANT OBSERVER REPORT (${new Date().toISOString()})`,
+    `AXE BOT LIVE QUANT OBSERVER REPORT (${new Date().toISOString()})`,
     `Status: ${snap.engine?.status ?? 'UNKNOWN'} | Config v${cfgState.version} | Wallet: ${walletSol.toFixed(4)} SOL | Open: ${(snap.positions ?? []).length}`,
     `Live All (${liveAll.trades}): WR=${liveAll.winRatePct}% | Net=${liveAll.netSol >= 0 ? '+' : ''}${liveAll.netSol} SOL | AvgWin=+${liveAll.avgWinPct}% | AvgLoss=${liveAll.avgLossPct}% | PF=${liveAll.profitFactor}`,
     `Live Last 20 (${liveRecent20.trades}): WR=${liveRecent20.winRatePct}% | Net=${liveRecent20.netSol >= 0 ? '+' : ''}${liveRecent20.netSol} SOL`,

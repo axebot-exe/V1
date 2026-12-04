@@ -145,6 +145,13 @@ impl NoncePool {
             .unwrap_or_default()
     }
 
+    pub fn snapshot(&self) -> Vec<NonceAccount> {
+        self.accounts
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     /// Claims the next ready durable nonce account in round-robin order and marks it in-flight
     /// (`ready = false`) until the RPC/Geyser sync observes its advanced hash.
     pub fn next_ready(&self) -> Option<NonceAccount> {
