@@ -498,19 +498,24 @@ export class SolanaLiveFeed {
         }
       }
 
-      // 1c. Live Mode (RUNNING): instant Dev-Dump Exit + ruggedCreators learning + PumpPortal KOL Mirror Sell
-      if (msg.txType === 'sell' && msg.traderPublicKey && this.cp.engineStatus === 'RUNNING') {
-        const livePos = this.cp.openPositions().find((p) => !p.id.startsWith('paper_') && p.mint === msg.mint);
-        if (livePos) {
-          const creator = this.liveCreators.get(msg.mint);
-          if (creator && msg.traderPublicKey === creator) {
-            this.ruggedCreators.add(creator);
-            this.cp.dispatchLiveMirrorSell(msg.mint, 'Dev dump');
-            return;
+      // 1c. Live Mode (RUNNING) & Rust Paper Mode (SHADOW): instant PumpPortal KOL Mirror Sell (+ Dev-Dump in RUNNING)
+      if (msg.txType === 'sell' && msg.traderPublicKey && (this.cp.engineStatus === 'RUNNING' || this.rustDrivesPaper)) {
+        const wantPaper = this.rustDrivesPaper;
+        const heldPos = this.cp.openPositions().find(
+          (p) => (wantPaper ? p.id.startsWith('paper_') : !p.id.startsWith('paper_')) && p.mint === msg.mint,
+        );
+        if (heldPos) {
+          if (!wantPaper) {
+            const creator = this.liveCreators.get(msg.mint);
+            if (creator && msg.traderPublicKey === creator) {
+              this.ruggedCreators.add(creator);
+              this.cp.dispatchLiveMirrorSell(msg.mint, 'Dev dump');
+              return;
+            }
           }
           if (this.watchedKolKeys.has(msg.traderPublicKey)) {
             const kol = this.cp.listKolsCached().find((k) => k.pubkey === msg.traderPublicKey);
-            if (kol && livePos.kolId === kol.id) {
+            if (kol && heldPos.kolId === kol.id) {
               this.cp.dispatchLiveMirrorSell(msg.mint, kol.label);
               return;
             }
@@ -1508,7 +1513,11 @@ export class SolanaLiveFeed {
     if (this.cp.engineStatus === 'SHADOW' && this.rustDrivesPaper) {
       if (ev.venue === 'Pump.fun') {
         const mintBuf = b58Decode(msg.mint);
-        const curveKey = msg.bondingCurveKey || (mintBuf.length === 32 ? derivePda([Buffer.from('bonding-curve'), mintBuf], PUMPFUN_PROGRAM) : null) || msg.mint;
+        const validCurve = msg.bondingCurveKey && msg.bondingCurveKey !== msg.mint ? msg.bondingCurveKey : null;
+        const curveKey = validCurve || (mintBuf.length === 32 ? derivePda([Buffer.from('bonding-curve'), mintBuf], PUMPFUN_PROGRAM) : null) || msg.mint;
+        if (this.pumpWs?.readyState === WebSocket.OPEN) {
+          this.pumpWs.send(JSON.stringify({ method: 'subscribeTokenTrade', keys: [msg.mint] }));
+        }
         const cfg = this.cp.configState().config;
         const copyRatio = cfg.strategy.copy_ratio ?? 0.7;
         const rawSol = msg.solAmount && msg.solAmount > 0 ? msg.solAmount * copyRatio : kol.buySizeSol;

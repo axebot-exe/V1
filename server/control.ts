@@ -362,8 +362,13 @@ export class ControlPlane extends EventEmitter {
     const r = this.rt!;
     if ((e as { type: string }).type === 'paper_positions_updated') {
       const rawEv = e as unknown as { ts: number; positions: Position[]; closed?: ClosedPosition & { exitSol?: number } };
-      if (rawEv.closed && typeof rawEv.closed.proceedsSol !== 'number' && typeof rawEv.closed.exitSol === 'number') {
-        rawEv.closed.proceedsSol = rawEv.closed.exitSol;
+      if (rawEv.closed) {
+        if (typeof rawEv.closed.proceedsSol !== 'number' && typeof rawEv.closed.exitSol === 'number') {
+          rawEv.closed.proceedsSol = rawEv.closed.exitSol;
+        }
+        if (rawEv.closed.id && !rawEv.closed.id.startsWith('cl_paper_')) {
+          rawEv.closed.id = rawEv.closed.id.startsWith('paper_') ? `cl_${rawEv.closed.id}` : `cl_paper_${rawEv.closed.id}`;
+        }
       }
       e = { type: 'position_updated', ts: rawEv.ts, positions: rawEv.positions, closed: rawEv.closed, paper: true } as AdapterEvent;
     }
@@ -408,6 +413,9 @@ export class ControlPlane extends EventEmitter {
             return true;
           }),
         ].slice(0, 200);
+        if (e.burst.fanout > 0) {
+          this.db.raw.prepare('DELETE FROM bursts WHERE mint = ? AND fanout = 0 AND ABS(ts - ?) < 60000').run(e.burst.mint, e.burst.ts);
+        }
         this.db.insertBurst(e.burst, null);
         // Update live lander telemetry counters & hourly burn circuit breaker when a real fan-out burst lands over the bridge.
         if (e.burst.outcome === 'filled' && e.burst.fanout > 0) {
@@ -743,6 +751,8 @@ export class ControlPlane extends EventEmitter {
       this.liveChain = e.chain;
       if (this.rt) {
         this.rt.chain = { ...this.rt.chain, slot: e.chain.slot, shredLatencyMs: e.chain.shredLatencyMs };
+        this.publish({ ...e, chain: this.rt.chain });
+        return;
       }
     } else if (e.type === 'burst_dispatched') {
       if (this.rt && now - this.lastEngineBurstAt < 10_000) return;
