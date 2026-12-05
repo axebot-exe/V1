@@ -165,44 +165,13 @@ export class ControlPlane extends EventEmitter {
     this.publish({ type: 'kols_updated', ts: Date.now(), kols: this.db.listKols() });
   }
 
-  /** Automatic KOL Circuit Breaker: pauses any enabled KOL that drops <15% WR over its last 20 trades OR loses >0.50 SOL rolling. */
-  private evaluateKolCircuitBreaker(closed: ClosedPosition) {
-    if (!closed.kolId || closed.kolId === 'creator_buyback') return;
-    const kol = this.db.getKol(closed.kolId);
-    if (!kol || !kol.enabled) return;
-    const isPaper = closed.id.startsWith('cl_paper_');
-    const sinceTs = Number(this.db.getMeta(`kol_breaker_since:${kol.id}`) ?? 0);
-    const pool = this.db.listClosed(500);
-    const recent = pool
-      .filter((c) => c.kolId === closed.kolId && c.id.startsWith('cl_paper_') === isPaper && c.closedAt >= sinceTs)
-      .slice(0, 20);
-    if (recent.length === 0) return;
-    const wins = recent.filter((c) => c.proceedsSol > c.entrySol).length;
-    const winRate = wins / recent.length;
-    const rollingNet = recent.reduce((acc, c) => acc + (c.proceedsSol - c.entrySol), 0);
-    const lowWr = recent.length >= 20 && winRate < 0.15;
-    const heavyLoss = recent.length >= 10 && rollingNet < -1.00;
-    if (!lowWr && !heavyLoss) return;
-    const paused: Kol = { ...kol, enabled: false };
-    this.db.upsertKol(paused);
-    this.cloud?.syncKol(paused);
-    this.db.audit({
-      actor: 'circuit-breaker',
-      ip: null,
-      action: 'kol.auto_paused',
-      target: kol.id,
-      detail: {
-        label: kol.label,
-        mode: isPaper ? 'paper' : 'live',
-        trades: recent.length,
-        winRatePct: +(winRate * 100).toFixed(1),
-        rollingNetSol: +rollingNet.toFixed(4),
-        reason: lowWr ? 'win_rate_below_15pct' : 'rolling_loss_exceeded_0.50_sol',
-      },
-    });
-    void this.engine.command({ type: 'kol.remove', id: kol.id }).catch(() => {});
-    this.publish({ type: 'kols_updated', ts: Date.now(), kols: this.db.listKols() });
-    console.warn(`[breaker] Auto-paused KOL ${kol.label} (${kol.id}): ${recent.length} trades, ${(winRate * 100).toFixed(1)}% WR, ${rollingNet.toFixed(4)} SOL rolling`);
+  /**
+   * Per-KOL auto-pause is disabled to match E2x1's tail-runner strategy (~35% WR rides normal
+   * small drawdowns to catch +200%..+1,100% runners). Global risk caps (max_hourly_burn_sol,
+   * hot_wallet_ceiling) remain active.
+   */
+  private evaluateKolCircuitBreaker(_closed: ClosedPosition) {
+    return;
   }
 
   /** Forwards a live mainnet KOL or launch trigger over the bridge to the Rust engine when RUNNING. */

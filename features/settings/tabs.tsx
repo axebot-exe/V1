@@ -208,7 +208,7 @@ export function ExitsTab() {
       >
         <div className="rounded-xl border border-sky-400/25 bg-sky-400/8 px-4 py-3 text-xs text-sky-200 sm:col-span-2 xl:col-span-3 space-y-1">
           <div><strong className="font-semibold text-sky-100">Event-driven E2x1 mirror exits (zero Lighthouse TTL):</strong> No TP/SL, TWAP, or staged ladders. Every open ephemeral account dumps 100% with <code className="text-sky-100">min_sol_output = 0</code> on watchlist sell detection.</div>
-          <div><strong className="font-semibold text-sky-100">Two Sell Modes (Tipped-Only — Astralane / Helius Sender / Jito):</strong> Normal exits share 1 durable nonce; 1-slot emergency flips (<code className="text-sky-100">sell_slot &lt;= opened_slot + 2</code>) omit <code className="text-sky-100">advanceNonce</code> and blast 3 recent-blockhash tipped copies simultaneously.</div>
+          <div><strong className="font-semibold text-sky-100">Two Sell Modes (4-Way Race — Direct SWQoS + Astralane / Helius Sender / Jito):</strong> Normal exits share 1 durable nonce across all 4 landers (Direct SWQoS at 12M µL/CU + tipped relays at 1M µL/CU); 1-slot emergency flips (<code className="text-sky-100">sell_slot &lt;= opened_slot + 2</code>) omit <code className="text-sky-100">advanceNonce</code> and blast recent-blockhash copies simultaneously.</div>
         </div>
         <ToggleField path="exits.auto_close_account" label="Auto CloseAccount on full exit" desc="Reclaims 0.0021576 SOL rent per closed Token-2022 ephemeral account." />
       </Section>
@@ -231,7 +231,7 @@ export function TreasuryTab() {
         <NumField path="treasury.slippage_bps" label="Swap slippage" unit="bps" />
         <NumField path="treasury.max_priority_fee_lamports" label="Max priority fee" unit="lamports" />
       </Section>
-      {!on && <p className="text-sm text-muted">Auto-sweep is off. WSOL stays in the vault until you move it.</p>}
+      {!on && <p className="text-sm text-muted">Auto-sweep is off. Native SOL stays in the hot wallet until you move it.</p>}
     </div>
   );
 }

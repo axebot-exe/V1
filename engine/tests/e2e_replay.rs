@@ -235,10 +235,10 @@ fn e2x1_shared_nonce_buy_race_and_1_slot_mirror_exit() {
         V1TransactionConfig::default(),
         false,
     );
-    assert_eq!(sell_variants.len(), 3); // Asymmetric sells: tipped landers only (Astralane, Helius, Jito)
+    assert_eq!(sell_variants.len(), 4); // 4-way E2x1 sell race: Direct SWQoS (TPU) + Astralane, Helius, Jito
     assert_eq!(nonces.ready_count(), 3); // Exactly 1 more nonce consumed for the entire sell race
+    assert!(sell_variants.iter().any(|v| v.lander == LanderId::Tpu && v.tip_lamports == 0));
     for v in &sell_variants {
-        assert_ne!(v.lander_id, LanderId::Tpu);
         assert_eq!(v.tx.recent_blockhash, sell_variants[0].tx.recent_blockhash);
         assert_eq!(v.tx.instructions[0].label, "advance_nonce");
         assert_eq!(v.tx.instructions[3].label, "pumpfun_sell");
@@ -254,7 +254,7 @@ fn e2x1_shared_nonce_buy_race_and_1_slot_mirror_exit() {
         V1TransactionConfig::default(),
         true,
     );
-    assert_eq!(emergency_variants.len(), 3);
+    assert_eq!(emergency_variants.len(), 4);
     assert_eq!(nonces.ready_count(), 3); // Zero nonces consumed
     for v in &emergency_variants {
         assert_ne!(v.tx.instructions[0].label, "advance_nonce");

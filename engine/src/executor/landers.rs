@@ -145,13 +145,13 @@ impl LanderFanOut {
         self.http.clone()
     }
 
-    /// Generates distinct-signature native Pump.fun sell variants across tipped providers ONLY
-    /// (Astralane / Helius Sender / Jito at 1M uL/CU + 0.001–0.0011 SOL tip; Direct SWQoS omitted
-    /// per `E2x1` asymmetric sell execution where 15/15 sells land via tipped paths).
+    /// Generates distinct-signature native Pump.fun sell variants across ALL enabled landers
+    /// (4-way `E2x1` race: Direct SWQoS / TPU at 12M uL/CU with 0 tip + tipped relays
+    /// Astralane / Helius Sender / Jito at 1M uL/CU + 0.001–0.0011 SOL tip).
     ///
-    /// - Normal exit (`emergency_non_nonce == false`): shares ONE durable nonce across all tipped copies.
+    /// - Normal exit (`emergency_non_nonce == false`): shares ONE durable nonce across all copies.
     /// - Emergency 1-slot flip (`emergency_non_nonce == true`): omits `advanceNonce` and blasts
-    ///   recent-blockhash tipped copies simultaneously so it never stalls on nonce contention.
+    ///   recent-blockhash copies simultaneously so it never stalls on nonce contention.
     #[allow(clippy::too_many_arguments)]
     pub fn build_sell_variants(
         &self,
@@ -193,25 +193,34 @@ impl LanderFanOut {
         let tip_base = self.tip_cursor.fetch_add(1, Ordering::Relaxed);
         let mut variants = Vec::new();
         for (lander_idx, lander) in landers.iter().enumerate() {
-            // Asymmetric E2x1 sell path: tipped providers ONLY (skip Direct SWQoS / TPU on sells).
-            if !lander.enabled || lander.fanout == 0 || lander.id == LanderId::Tpu {
+            // 4-way E2x1 sell race: Direct SWQoS / TPU (12M uL/CU, 0 tip) + tipped relays (Astralane / Helius / Jito).
+            if !lander.enabled || lander.fanout == 0 {
                 continue;
             }
+            let is_tpu = lander.id == LanderId::Tpu;
             let sell_fanout = if lander.id == LanderId::Jito {
                 1
             } else {
                 lander.fanout.min(2)
             };
             for idx in 0..sell_fanout {
-                let tip_account = if lander.tip_accounts.is_empty() {
+                let tip_account = if is_tpu || lander.tip_accounts.is_empty() {
                     [0u8; 32]
                 } else {
                     lander.tip_accounts[(tip_base + idx) % lander.tip_accounts.len()]
                 };
-                let tip_lamports = lander.min_tip_lamports.max(100_000);
-                let micro_lamports_per_cu = base_micro_lamports
-                    .max(1_000_000)
-                    .saturating_add(((lander_idx * 16 + idx) as u64) * 10);
+                let tip_lamports = if is_tpu {
+                    0
+                } else {
+                    lander.min_tip_lamports.max(100_000)
+                };
+                let micro_lamports_per_cu = if is_tpu {
+                    12_000_000u64.saturating_add(((lander_idx * 16 + idx) as u64) * 10)
+                } else {
+                    base_micro_lamports
+                        .max(1_000_000)
+                        .saturating_add(((lander_idx * 16 + idx) as u64) * 10)
+                };
 
                 let tx = self.builder.build_sell_tx(
                     sell_ixs.to_vec(),

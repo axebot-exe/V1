@@ -107,6 +107,23 @@ export function WatchlistView() {
     window.addEventListener('hashchange', read);
     return () => window.removeEventListener('hashchange', read);
   }, []);
+  const isPaper = state.engine.status === 'SHADOW';
+  const paperStatsByKol = useMemo(() => {
+    const map = new Map<string, { wins: number; losses: number; realizedSol: number; lastSeenSlot: number }>();
+    if (!isPaper) return map;
+    for (const c of state.closed) {
+      if (!c.kolId || !c.id.startsWith('cl_paper_')) continue;
+      const cur = map.get(c.kolId) ?? { wins: 0, losses: 0, realizedSol: 0, lastSeenSlot: 0 };
+      const net = (c.proceedsSol ?? 0) - (c.entrySol ?? 0);
+      if (net > 0) cur.wins += 1;
+      else cur.losses += 1;
+      cur.realizedSol = +(cur.realizedSol + net).toFixed(6);
+      const slot = c.buySlot ?? 0;
+      if (slot > cur.lastSeenSlot) cur.lastSeenSlot = slot;
+      map.set(c.kolId, cur);
+    }
+    return map;
+  }, [isPaper, state.closed]);
   const rows = useMemo(() => {
     const s = q.trim().toLowerCase();
     return state.kols.filter((k) => !s || k.label.toLowerCase().includes(s) || k.pubkey.toLowerCase().includes(s));
@@ -139,8 +156,11 @@ export function WatchlistView() {
               <thead><tr><Th>On</Th><Th>Wallet</Th><Th>Quote</Th><Th right>Trigger margin</Th><Th right>Buy size</Th><Th right>Max curve</Th><Th right>Win rate</Th><Th right>Realized PnL</Th><Th right>Last seen</Th><Th right><span className="sr-only">Actions</span></Th></tr></thead>
               <tbody>
                 {rows.map((k) => {
-                  const n = k.stats.wins + k.stats.losses;
-                  const wr = n ? (k.stats.wins / n) * 100 : null;
+                  const st = isPaper
+                    ? (paperStatsByKol.get(k.id) ?? { wins: 0, losses: 0, realizedSol: 0, lastSeenSlot: k.stats.lastSeenSlot })
+                    : k.stats;
+                  const n = st.wins + st.losses;
+                  const wr = n ? (st.wins / n) * 100 : null;
                   return (
                     <tr key={k.id} id={k.id} className={cx('hover:bg-card', !k.enabled && 'opacity-60', focusId === k.id && 'flash-in bg-accent/10')}>
                       <Td><Toggle checked={k.enabled} label={`${k.enabled ? 'Disable' : 'Enable'} ${k.label}`} onChange={(v) => run({ type: 'kol.toggle', id: k.id, enabled: v }, `${k.label} ${v ? 'enabled' : 'disabled'}`)} /></Td>
@@ -157,11 +177,11 @@ export function WatchlistView() {
                       <Td right mono>{k.maxCurveReserveSol} <span className="text-muted">SOL</span></Td>
                       <Td right mono>
                         <Link href={`/?tab=closed&kol=${encodeURIComponent(k.id)}`} className="hover:text-accent hover:underline" title={`View ${k.label} trades on Overview`}>
-                          {wr == null ? '—' : `${wr.toFixed(0)}%`} <span className="text-[0.72rem] text-muted">({k.stats.wins}/{n})</span>
+                          {wr == null ? '—' : `${wr.toFixed(0)}%`} <span className="text-[0.72rem] text-muted">({st.wins}/{n})</span>
                         </Link>
                       </Td>
-                      <Td right mono className={tone(k.stats.realizedSol)}>{fmtSol(k.stats.realizedSol, 3, true)}</Td>
-                      <Td right mono className="text-fg2">{k.stats.lastSeenSlot ? `#${fmtSlot(k.stats.lastSeenSlot)}` : '—'}</Td>
+                      <Td right mono className={tone(st.realizedSol)}>{fmtSol(st.realizedSol, 3, true)}</Td>
+                      <Td right mono className="text-fg2">{st.lastSeenSlot ? `#${fmtSlot(st.lastSeenSlot)}` : '—'}</Td>
                       <Td right>
                         <div className="flex justify-end gap-1">
                           <Link href={`/?tab=closed&kol=${encodeURIComponent(k.id)}`} aria-label={`View ${k.label} trades`} title="View trades" className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-fg2 hover:bg-raised hover:text-fg">
