@@ -107,28 +107,35 @@ export function parseWalletInput(raw: string): { pubkey: string; kind: 'watch' |
   return { pubkey: b58Encode(pubBytes), kind: 'imported' };
 }
 
-/** Fetches live native SOL balances for up to 100 wallets in a single batched RPC call. */
-export async function fetchSolBalances(rpcUrl: string, pubkeys: string[]): Promise<Record<string, number>> {
+/** Fetches live native SOL balances for up to 100 wallets in a single batched RPC call with automatic backup fallback. */
+export async function fetchSolBalances(rpcUrls: string | string[], pubkeys: string[]): Promise<Record<string, number>> {
   const out: Record<string, number> = {};
-  if (!rpcUrl || pubkeys.length === 0) return out;
-  try {
-    const res = await fetch(rpcUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'getMultipleAccounts',
-        params: [pubkeys.slice(0, 100), { encoding: 'base64', dataSlice: { offset: 0, length: 0 } }],
-      }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return out;
-    const data = await res.json() as { result?: { value?: Array<{ lamports?: number } | null> } };
-    const vals = data.result?.value ?? [];
-    for (let i = 0; i < pubkeys.length && i < vals.length; i++) {
-      out[pubkeys[i]] = (vals[i]?.lamports ?? 0) / 1e9;
-    }
-  } catch { /* best-effort live balance */ }
+  if (pubkeys.length === 0) return out;
+  const raw = Array.isArray(rpcUrls) ? rpcUrls : [rpcUrls];
+  const candidates = [...new Set([...raw, 'https://solana-rpc.publicnode.com', 'https://api.mainnet-beta.solana.com'].filter((u) => typeof u === 'string' && u.startsWith('http')))];
+  const body = JSON.stringify({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'getMultipleAccounts',
+    params: [pubkeys.slice(0, 100), { encoding: 'base64', dataSlice: { offset: 0, length: 0 } }],
+  });
+  for (const url of candidates) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) continue;
+      const data = await res.json() as { error?: unknown; result?: { value?: Array<{ lamports?: number } | null> } };
+      if (data.error || !Array.isArray(data.result?.value)) continue;
+      const vals = data.result.value;
+      for (let i = 0; i < pubkeys.length && i < vals.length; i++) {
+        out[pubkeys[i]] = (vals[i]?.lamports ?? 0) / 1e9;
+      }
+      return out;
+    } catch { /* try next RPC */ }
+  }
   return out;
 }

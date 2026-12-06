@@ -2008,25 +2008,47 @@ export class SolanaLiveFeed {
     });
   }
 
+  private rpcHttpCandidates(): string[] {
+    const backups = this.cp.configState().config.network.rpc_backup_urls ?? [];
+    const list = [this.endpoints.httpUrl, ...backups, 'https://solana-rpc.publicnode.com', PUBLIC_SOLANA_HTTP];
+    return [...new Set(list.filter((u) => typeof u === 'string' && u.startsWith('http')))];
+  }
+
+  private async rpcPostWithFallback<T>(body: unknown, timeoutMs = 5000): Promise<T | null> {
+    const payload = JSON.stringify(body);
+    for (const url of this.rpcHttpCandidates()) {
+      try {
+        const r = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!r.ok) continue;
+        const j = await r.json() as T & { error?: unknown };
+        if (j && typeof j === 'object' && 'error' in j && j.error) continue;
+        return j;
+      } catch { /* try next RPC */ }
+    }
+    return null;
+  }
+
   private async refreshSolBalanceFast() {
     const hotWallet = this.cp.configState().config.wallets.hot_wallet_pubkey;
     if (!hotWallet) return;
-    try {
-      const r = await fetch(this.endpoints.httpUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [hotWallet, { commitment: 'processed' }] }),
-      });
-      if (!r.ok) return;
-      const j = await r.json() as { result?: { value?: number } };
-      if (typeof j.result?.value === 'number') {
-        const nextSol = j.result.value / 1e9;
-        if (Math.abs(nextSol - this.solBalance) > 1e-6) {
-          this.solBalance = nextSol;
-        }
-        this.emitBalances();
+    const j = await this.rpcPostWithFallback<{ result?: { value?: number } }>({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'getBalance',
+      params: [hotWallet, { commitment: 'processed' }],
+    });
+    if (typeof j?.result?.value === 'number') {
+      const nextSol = j.result.value / 1e9;
+      if (Math.abs(nextSol - this.solBalance) > 1e-6) {
+        this.solBalance = nextSol;
       }
-    } catch { /* ignore */ }
+      this.emitBalances();
+    }
   }
 
   private async refreshMarketAndBalance() {
@@ -2040,40 +2062,27 @@ export class SolanaLiveFeed {
 
     const hotWallet = this.cp.configState().config.wallets.hot_wallet_pubkey;
     if (hotWallet) {
-      // Always use primary paid Helius HTTP RPC for live account lookup (never fall back to rate-limited public mainnet-beta HTTP).
-    const rpcUrl = this.endpoints.httpUrl;
+      // Try primary RPC first and automatically fall back to configured backup RPCs if primary is rate-limited/exhausted.
       const sumSplMint = async (mint: string): Promise<number | null> => {
-        try {
-          const r = await fetch(rpcUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'getTokenAccountsByOwner',
-              params: [hotWallet, { mint }, { encoding: 'jsonParsed', commitment: 'confirmed' }],
-            }),
-          });
-          if (!r.ok) return null;
-          const j = await r.json() as {
-            result?: { value?: Array<{ account?: { data?: { parsed?: { info?: { tokenAmount?: { uiAmount?: number | null } } } } } }> };
-          };
-          const list = j.result?.value;
-          if (!Array.isArray(list)) return null;
-          return list.reduce((a, x) => a + (x.account?.data?.parsed?.info?.tokenAmount?.uiAmount ?? 0), 0);
-        } catch {
-          return null;
-        }
-      };
-      try {
-        const r = await fetch(rpcUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBalance', params: [hotWallet] }),
+        const j = await this.rpcPostWithFallback<{
+          result?: { value?: Array<{ account?: { data?: { parsed?: { info?: { tokenAmount?: { uiAmount?: number | null } } } } } }> };
+        }>({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'getTokenAccountsByOwner',
+          params: [hotWallet, { mint }, { encoding: 'jsonParsed', commitment: 'confirmed' }],
         });
-        const j = await r.json() as { result?: { value?: number } };
-        if (typeof j.result?.value === 'number') this.solBalance = j.result.value / 1e9;
-      } catch { /* ignore */ }
+        const list = j?.result?.value;
+        if (!Array.isArray(list)) return null;
+        return list.reduce((a, x) => a + (x.account?.data?.parsed?.info?.tokenAmount?.uiAmount ?? 0), 0);
+      };
+      const bal = await this.rpcPostWithFallback<{ result?: { value?: number } }>({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getBalance',
+        params: [hotWallet],
+      });
+      if (typeof bal?.result?.value === 'number') this.solBalance = bal.result.value / 1e9;
       const [wsol, usdc] = await Promise.all([
         sumSplMint('So11111111111111111111111111111111111111112'),
         sumSplMint('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'),

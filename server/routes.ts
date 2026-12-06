@@ -106,8 +106,8 @@ export function routes(env: Env, db: Db, cp: ControlPlane): Route[] {
     // ---------- custom wallets ----------
     { method: 'GET', path: '/api/wallets', auth: true, limit: 'read', handler: async () => {
       const rows = db.listWallets();
-      const rpcUrl = cp.rpcHttpUrl();
-      const bals = await fetchSolBalances(rpcUrl, rows.map((w) => w.pubkey));
+      const rpcUrls = [cp.rpcHttpUrl(), ...(cp.configState().config.network.rpc_backup_urls ?? [])];
+      const bals = await fetchSolBalances(rpcUrls, rows.map((w) => w.pubkey));
       return { items: rows.map((w) => ({ ...w, sol: bals[w.pubkey] ?? 0 })) };
     } },
     { method: 'POST', path: '/api/wallets/generate', auth: true, limit: 'write', handler: (c) => {
@@ -130,8 +130,8 @@ export function routes(env: Env, db: Db, cp: ControlPlane): Route[] {
       const wallet = { id: `wal_${randomUUID().slice(0, 10)}`, label, pubkey: parsed.pubkey, kind: parsed.kind, createdAt: Date.now() };
       db.insertWallet(wallet);
       db.audit({ ...actor(c), action: 'wallet.add', target: wallet.id, detail: { label, pubkey: wallet.pubkey, kind: wallet.kind } });
-      const rpcUrl = cp.rpcHttpUrl();
-      const bals = await fetchSolBalances(rpcUrl, [wallet.pubkey]);
+      const rpcUrls = [cp.rpcHttpUrl(), ...(cp.configState().config.network.rpc_backup_urls ?? [])];
+      const bals = await fetchSolBalances(rpcUrls, [wallet.pubkey]);
       c.res.statusCode = 201;
       return { wallet: { ...wallet, sol: bals[wallet.pubkey] ?? 0 } };
     } },
