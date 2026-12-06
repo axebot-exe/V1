@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { Snowflake, Upload, X } from '@/components/icons';
 import { Skeleton, cx } from '@/components/ui';
 import { computePaperEquitySol, usePaperBalance } from '@/lib/paper';
-import { kolLabel, portfolioUsd, useCommand, useTerminal } from '@/lib/store';
+import { kolLabel, portfolioUsd, useTerminal } from '@/lib/store';
 import { fmtSol, fmtUsd, tone } from '@/lib/format';
 import type { FeedEvent } from '@/lib/types';
 import { DateRangePicker, PnlCalendarButton, rangeForPreset, type DateRangeValue } from './DateAndPnlCalendar';
@@ -33,7 +33,6 @@ function Kpi({ label, href, extra, children, sub, first }: { label: string; href
 export function OverviewView() {
   const { state } = useTerminal();
   const [paperStartSol, , paperResetAt] = usePaperBalance();
-  const { run, busy } = useCommand();
   const [tab, setTab] = useState<Tab>('positions');
   const [source, setSource] = useState<Source>('all');
   const [kolFilter, setKolFilter] = useState<string | null>(null);
@@ -123,7 +122,6 @@ export function OverviewView() {
   const enabled = state.kols.filter((k) => k.enabled).length;
   const kolFills = closedP.filter((c) => !!c.kolId).length + open.filter((p) => !!p.kolId).length;
   const shadow = state.engine.status === 'SHADOW';
-  const killed = state.engine.status === 'KILLED';
   const now = new Date();
   const dateStr = `${now.toLocaleDateString('en-GB', { weekday: 'long' })}, ${now.toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}`;
 
@@ -174,13 +172,6 @@ export function OverviewView() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <button type="button" role="switch" aria-checked={shadow} disabled={busy || killed || loading || !engineOnline}
-            title={!engineOnline ? 'Connect the Rust engine to toggle Paper Mode' : undefined}
-            onClick={() => run({ type: 'engine.set', status: shadow ? 'RUNNING' : 'SHADOW' }, shadow ? 'Paper Mode off: engine running' : 'Paper Mode on: nothing is sent')}
-            className="inline-flex h-9 items-center gap-2.5 rounded-[0.68rem] border border-line bg-card pl-3 pr-2 text-[0.84rem] font-medium hover:bg-raised disabled:cursor-not-allowed disabled:opacity-50">
-            Paper Mode
-            <span className={cx('relative h-5 w-9 rounded-full transition-colors', shadow ? 'bg-emerald-500' : 'bg-line2')}><span className={cx('absolute top-0.5 size-4 rounded-full bg-white transition-[left]', shadow ? 'left-[1.1rem]' : 'left-0.5')} /></span>
-          </button>
           <PnlCalendarButton closed={state.closed} positions={state.positions} solUsd={px} defaultPaper={shadow} />
           <DateRangePicker value={dateRange} onChange={setDateRange} />
         </div>
