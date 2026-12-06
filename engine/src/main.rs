@@ -1327,11 +1327,24 @@ async fn main() {
                     "method": "getLatestBlockhash",
                     "params": [{ "commitment": "processed" }]
                 });
-                if let Ok(resp) = http.post(&bh_rpc).json(&body).send().await {
-                    if let Ok(v) = resp.json::<Value>().await {
-                        if let Some(bh_str) = v.pointer("/result/value/blockhash").and_then(|x| x.as_str()) {
-                            if let Ok(bh) = pubkey_from_bs58(bh_str) {
-                                bh_exec.set_recent_blockhash(bh);
+                for url in [
+                    bh_rpc.as_str(),
+                    "https://solana-rpc.publicnode.com",
+                    "https://api.mainnet-beta.solana.com",
+                ] {
+                    if url.trim().is_empty() {
+                        continue;
+                    }
+                    if let Ok(resp) = http.post(url).json(&body).send().await {
+                        if !resp.status().is_success() {
+                            continue;
+                        }
+                        if let Ok(v) = resp.json::<Value>().await {
+                            if let Some(bh_str) = v.pointer("/result/value/blockhash").and_then(|x| x.as_str()) {
+                                if let Ok(bh) = pubkey_from_bs58(bh_str) {
+                                    bh_exec.set_recent_blockhash(bh);
+                                    break;
+                                }
                             }
                         }
                     }

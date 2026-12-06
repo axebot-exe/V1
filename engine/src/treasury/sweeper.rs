@@ -152,19 +152,31 @@ impl TreasurySweeper {
         })
     }
 
-    /// Queries native SOL balance of `hot_wallet_bs58` via RPC, falling back to WSOL `BalanceCache`.
+    /// Queries native SOL balance of `hot_wallet_bs58` via RPC (with backup fallback), falling back to WSOL `BalanceCache`.
     async fn resolve_sweepable_sol_lamports(&self, cfg: &SweeperConfig) -> u64 {
-        if !cfg.hot_wallet_bs58.is_empty() && !cfg.rpc_url.trim().is_empty() {
+        if !cfg.hot_wallet_bs58.is_empty() {
             let body = serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "getBalance",
                 "params": [cfg.hot_wallet_bs58, { "commitment": "confirmed" }]
             });
-            if let Ok(resp) = self.http.post(&cfg.rpc_url).json(&body).send().await {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                    if let Some(lamports) = v.pointer("/result/value").and_then(|x| x.as_u64()) {
-                        return lamports;
+            for url in [
+                cfg.rpc_url.as_str(),
+                "https://solana-rpc.publicnode.com",
+                "https://api.mainnet-beta.solana.com",
+            ] {
+                if url.trim().is_empty() {
+                    continue;
+                }
+                if let Ok(resp) = self.http.post(url).json(&body).send().await {
+                    if !resp.status().is_success() {
+                        continue;
+                    }
+                    if let Ok(v) = resp.json::<serde_json::Value>().await {
+                        if let Some(lamports) = v.pointer("/result/value").and_then(|x| x.as_u64()) {
+                            return lamports;
+                        }
                     }
                 }
             }

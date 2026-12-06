@@ -382,16 +382,33 @@ impl NoncePool {
             "method": "getMultipleAccounts",
             "params": [pk_strings, { "encoding": "base64", "commitment": "processed" }]
         });
-        let resp = http
-            .post(rpc_url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| format!("nonce RPC request failed: {e}"))?;
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("nonce RPC parse failed: {e}"))?;
+        let mut json: Option<serde_json::Value> = None;
+        for url in [
+            rpc_url,
+            "https://solana-rpc.publicnode.com",
+            "https://api.mainnet-beta.solana.com",
+        ] {
+            if url.trim().is_empty() {
+                continue;
+            }
+            let Ok(resp) = http.post(url).json(&payload).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if val.get("error").is_some_and(|e| !e.is_null()) {
+                continue;
+            }
+            if val.pointer("/result/value").and_then(|v| v.as_array()).is_some() {
+                json = Some(val);
+                break;
+            }
+        }
+        let json = json.ok_or_else(|| "nonce RPC missing result.value across primary + backups".to_string())?;
         let values = json
             .pointer("/result/value")
             .and_then(|v| v.as_array())

@@ -679,22 +679,13 @@ export class SolanaLiveFeed {
       const curveCoins = fresh.filter((c) => typeof c.bonding_curve === 'string' && c.bonding_curve.length >= 32);
       if (curveCoins.length > 0) {
         try {
-          const rpcCtrl = new AbortController();
-          const rpcTimer = setTimeout(() => rpcCtrl.abort(), 2000);
-          const rpcRes = await fetch(this.endpoints.httpUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal: rpcCtrl.signal,
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'getMultipleAccounts',
-              params: [curveCoins.map((c) => c.bonding_curve), { encoding: 'base64', commitment: 'processed' }],
-            }),
-          });
-          clearTimeout(rpcTimer);
-          if (rpcRes.ok) {
-            const rpcJson = (await rpcRes.json()) as { result?: { value?: ({ data?: [string, string] } | null)[] } };
+          const rpcJson = await this.rpcPostWithFallback<{ result?: { value?: ({ data?: [string, string] } | null)[] } }>({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getMultipleAccounts',
+            params: [curveCoins.map((c) => c.bonding_curve), { encoding: 'base64', commitment: 'processed' }],
+          }, 2000);
+          if (rpcJson) {
             const vals = rpcJson.result?.value;
             if (Array.isArray(vals)) {
               for (let i = 0; i < curveCoins.length; i++) {
@@ -975,31 +966,14 @@ export class SolanaLiveFeed {
     kolWallet?: string;
     prefetchedDexAccounts?: string[];
   }) {
-    // Always use primary paid Helius HTTP RPC for live account lookup (never fall back to rate-limited public mainnet-beta HTTP).
-    const rpcUrl = this.endpoints.httpUrl;
     const fetchSigs = async (): Promise<string[]> => {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 1800);
-      try {
-        const sigRes = await fetch(rpcUrl, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          signal: ctrl.signal,
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'getSignaturesForAddress',
-            params: [p.bondingCurveKey, { limit: 4, commitment: 'confirmed' }],
-          }),
-        });
-        if (!sigRes.ok) return [];
-        const sigJson = await sigRes.json() as { result?: Array<{ signature?: string; err?: unknown }> };
-        return (sigJson.result ?? []).filter((s) => s.signature && s.err == null).map((s) => s.signature!);
-      } catch {
-        return [];
-      } finally {
-        clearTimeout(t);
-      }
+      const sigJson = await this.rpcPostWithFallback<{ result?: Array<{ signature?: string; err?: unknown }> }>({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getSignaturesForAddress',
+        params: [p.bondingCurveKey, { limit: 4, commitment: 'confirmed' }],
+      }, 2000);
+      return (sigJson?.result ?? []).filter((x) => x.signature && x.err == null).map((x) => x.signature!);
     };
 
     const fetchPumpBuyAccounts = async (sig: string): Promise<string[] | null> => {
@@ -1048,24 +1022,16 @@ export class SolanaLiveFeed {
       if (!hotWallet || !userVolPda || !bcV2Pda) return null;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) await new Promise((r) => setTimeout(r, 150));
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 900);
         try {
-          const res = await fetch(rpcUrl, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            signal: ctrl.signal,
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 1,
-              method: 'getMultipleAccounts',
-              params: [[p.mint, p.bondingCurveKey], { encoding: 'base64', commitment: 'processed' }],
-            }),
-          });
-          if (!res.ok) continue;
-          const j = await res.json() as {
+          const j = await this.rpcPostWithFallback<{
             result?: { value?: Array<{ owner?: string; data?: [string, string] } | null> };
-          };
+          }>({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getMultipleAccounts',
+            params: [[p.mint, p.bondingCurveKey], { encoding: 'base64', commitment: 'processed' }],
+          }, 1500);
+          if (!j) continue;
           const [mintAcc, curveAcc] = j.result?.value ?? [];
           const tokenProg = mintAcc?.owner;
           if (
@@ -1106,8 +1072,6 @@ export class SolanaLiveFeed {
           ];
         } catch {
           continue;
-        } finally {
-          clearTimeout(t);
         }
       }
       return null;
