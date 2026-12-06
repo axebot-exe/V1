@@ -159,8 +159,10 @@ export function NumCell({ top, bottom, topCls }: { top: ReactNode; bottom?: Reac
   );
 }
 
-export function PctChip({ v }: { v: number }) {
-  const t = v > 0 ? 'bg-emerald-400/12 text-emerald-400' : v < 0 ? 'bg-rose-400/13 text-rose-400' : 'bg-raised text-fg2';
+export function PctChip({ v, light }: { v: number; light?: boolean }) {
+  const t = light
+    ? (v > 0 ? 'bg-emerald-500/15 text-emerald-700' : v < 0 ? 'bg-rose-500/15 text-rose-700' : 'bg-black/10 text-black')
+    : (v > 0 ? 'bg-emerald-400/12 text-emerald-400' : v < 0 ? 'bg-rose-400/13 text-rose-400' : 'bg-raised text-fg2');
   return <span className={cx('rounded-md px-1.5 py-0.5 text-[0.8rem] font-semibold tabular-nums', t)}>{v > 0 ? '+' : v < 0 ? '−' : ''}{Math.abs(v).toFixed(1)}%</span>;
 }
 

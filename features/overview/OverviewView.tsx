@@ -19,13 +19,13 @@ const Sep = () => <span aria-hidden className="h-4 w-px bg-line2" />;
 
 function Kpi({ label, href, extra, children, sub, first }: { label: string; href?: string; extra?: ReactNode; children: ReactNode; sub: ReactNode; first?: boolean }) {
   return (
-    <div className={cx('min-w-0 px-6 pb-6 pt-5', first && 'sm:pl-7')}>
-      <div className="flex h-6 items-center justify-between gap-2 whitespace-nowrap text-[0.9rem] text-fg2">
-        {href ? <Link href={href} className="hover:text-fg hover:underline">{label}</Link> : label}
+    <div className={cx('min-w-0 px-6 pb-6 pt-5', first && 'bg-white text-black sm:pl-7')}>
+      <div className={cx('flex h-6 items-center justify-between gap-2 whitespace-nowrap text-[0.9rem]', first ? 'text-black/75' : 'text-fg2')}>
+        {href ? <Link href={href} className={cx('hover:underline', first ? 'hover:text-black' : 'hover:text-fg')}>{label}</Link> : label}
         {extra}
       </div>
-      <div className={cx('truncate font-bold tracking-tight tabular-nums', first ? 'mb-1.5 mt-2.5 text-[2.9rem] leading-none' : 'mb-2 mt-3.5 text-[1.85rem] leading-none')}>{children}</div>
-      <div className="flex flex-wrap items-center gap-2 text-[0.85rem] text-muted">{sub}</div>
+      <div className={cx('truncate font-bold tracking-tight tabular-nums', first ? 'mb-1.5 mt-2.5 text-[2.9rem] leading-none text-black' : 'mb-2 mt-3.5 text-[1.85rem] leading-none')}>{children}</div>
+      <div className={cx('flex flex-wrap items-center gap-2 text-[0.85rem]', first ? 'text-black/70' : 'text-muted')}>{sub}</div>
     </div>
   );
 }
@@ -189,7 +189,7 @@ export function OverviewView() {
       {/* KPI card */}
       <section aria-label="Summary" className="mb-8 grid overflow-hidden rounded-[1.4rem] border border-line2 bg-panel sm:grid-cols-2 lg:grid-cols-[1.35fr_1fr_1fr_1fr_1fr] stat-grid">
         {loading ? Array.from({ length: 5 }).map((_, i) => <div key={i} className="px-6 py-6"><Skeleton className="h-4 w-24" /><Skeleton className="mt-4 h-9 w-36" /><Skeleton className="mt-3 h-3 w-28" /></div>) : <>
-          <Kpi first label="Total balance" href="/wallets" sub={<><span className={tone(pnlUsd)}>{fmtUsd(pnlUsd, true)}</span><PctChip v={totalPnlPct} />{dateRange.label.toLowerCase()}</>}>{fmtUsd(total)}</Kpi>
+          <Kpi first label="Total balance" href="/wallets" sub={<><span className={pnlUsd > 0 ? 'font-medium text-emerald-700' : pnlUsd < 0 ? 'font-medium text-rose-700' : 'text-black'}>{fmtUsd(pnlUsd, true)}</span><PctChip v={totalPnlPct} light />{dateRange.label.toLowerCase()}</>}>{fmtUsd(total)}</Kpi>
           <Kpi label="Period PnL" extra={
             <span role="group" aria-label="Units" className="inline-flex rounded-lg bg-raised p-0.5">
               {(['USD', 'SOL'] as const).map((u) => <button key={u} type="button" aria-pressed={unit === u} onClick={() => setUnit(u)} className={cx('rounded-md px-2 py-0.5 text-[0.72rem] font-semibold', unit === u ? 'bg-[#2b2b31] text-fg' : 'text-muted')}>{u}</button>)}
