@@ -123,6 +123,40 @@ impl ShadowTrader {
         self.rpc_url.read().map(|g| g.clone()).unwrap_or_default()
     }
 
+    /// Sends a JSON-RPC request to the primary RPC first, automatically falling back to
+    /// public backup RPCs when the primary returns HTTP errors (e.g. 401/403/429) or JSON-RPC errors.
+    async fn rpc_post_with_fallback(&self, req: &Value) -> Option<Value> {
+        let primary = self.current_rpc_url();
+        let mut urls: Vec<String> = Vec::with_capacity(3);
+        if !primary.trim().is_empty() {
+            urls.push(primary);
+        }
+        for fallback in [
+            "https://solana-rpc.publicnode.com",
+            "https://api.mainnet-beta.solana.com",
+        ] {
+            if !urls.iter().any(|u| u == fallback) {
+                urls.push(fallback.to_string());
+            }
+        }
+        for url in urls {
+            let Ok(resp) = self.http.post(&url).json(req).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(v) = resp.json::<Value>().await else {
+                continue;
+            };
+            if v.get("error").is_some_and(|e| !e.is_null()) {
+                continue;
+            }
+            return Some(v);
+        }
+        None
+    }
+
     pub fn exits(&self) -> Arc<ExitEngine> {
         Arc::clone(&self.exits)
     }
@@ -157,7 +191,7 @@ impl ShadowTrader {
     }
 
     /// Reads live bonding-curve reserves from Yellowstone Geyser `CurveCache` first (0-RPC),
-    /// falling back to Helius HTTP RPC `getAccountInfo`.
+    /// falling back to primary + backup HTTP RPC `getAccountInfo`.
     async fn resolve_curve(&self, pool_pda: &PubkeyBytes) -> Option<(f64, u64, bool)> {
         if let Some(c) = self.curves.get(pool_pda) {
             if c.virtual_token_reserves > 0 && c.virtual_sol_reserves > 0 {
@@ -168,18 +202,13 @@ impl ShadowTrader {
                 ));
             }
         }
-        let rpc = self.current_rpc_url();
-        if rpc.trim().is_empty() {
-            return None;
-        }
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "getAccountInfo",
             "params": [bs58_pk(pool_pda), { "encoding": "base64", "commitment": "processed" }]
         });
-        let resp = self.http.post(&rpc).json(&req).send().await.ok()?;
-        let v = resp.json::<Value>().await.ok()?;
+        let v = self.rpc_post_with_fallback(&req).await?;
         let b64 = v.pointer("/result/value/data/0")?.as_str()?;
         let buf = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
         parse_pumpfun_curve(&buf)
@@ -475,35 +504,30 @@ impl ShadowTrader {
             }
 
             if !need_rpc.is_empty() {
-                let rpc = self.current_rpc_url();
-                if !rpc.trim().is_empty() {
-                    let keys: Vec<String> = need_rpc.iter().map(|p| bs58_pk(&p.pool_or_curve)).collect();
-                    let body = json!({
-                        "jsonrpc": "2.0",
-                        "id": 1,
-                        "method": "getMultipleAccounts",
-                        "params": [keys, { "encoding": "base64", "commitment": "processed" }]
-                    });
-                    if let Ok(resp) = self.http.post(&rpc).json(&body).send().await {
-                        if let Ok(val) = resp.json::<Value>().await {
-                            if let Some(arr) = val.pointer("/result/value").and_then(|v| v.as_array()) {
-                                for (pos, entry) in need_rpc.iter().zip(arr.iter()) {
-                                    let parsed = entry
-                                        .pointer("/data/0")
-                                        .and_then(|s| s.as_str())
-                                        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-                                        .and_then(|buf| parse_pumpfun_curve(&buf));
-                                    if let Some((v_tok, v_sol, complete)) = parsed {
-                                        if complete {
-                                            self.close_shadow_position(pos.bot_token_account, "Curve graduated");
-                                            continue;
-                                        }
-                                        if v_tok > 0.0 && v_sol > 0 {
-                                            let px = (v_sol as f64 / 1e9) / v_tok;
-                                            if let Some(mut m) = self.meta.get_mut(&pos.bot_token_account) {
-                                                m.last_price_sol = px;
-                                            }
-                                        }
+                let keys: Vec<String> = need_rpc.iter().map(|p| bs58_pk(&p.pool_or_curve)).collect();
+                let body = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "getMultipleAccounts",
+                    "params": [keys, { "encoding": "base64", "commitment": "processed" }]
+                });
+                if let Some(val) = self.rpc_post_with_fallback(&body).await {
+                    if let Some(arr) = val.pointer("/result/value").and_then(|v| v.as_array()) {
+                        for (pos, entry) in need_rpc.iter().zip(arr.iter()) {
+                            let parsed = entry
+                                .pointer("/data/0")
+                                .and_then(|s| s.as_str())
+                                .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                                .and_then(|buf| parse_pumpfun_curve(&buf));
+                            if let Some((v_tok, v_sol, complete)) = parsed {
+                                if complete {
+                                    self.close_shadow_position(pos.bot_token_account, "Curve graduated");
+                                    continue;
+                                }
+                                if v_tok > 0.0 && v_sol > 0 {
+                                    let px = (v_sol as f64 / 1e9) / v_tok;
+                                    if let Some(mut m) = self.meta.get_mut(&pos.bot_token_account) {
+                                        m.last_price_sol = px;
                                     }
                                 }
                             }
