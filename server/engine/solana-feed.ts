@@ -193,6 +193,7 @@ export class SolanaLiveFeed {
   private slotRetry = 0;
   private pumpRetry = 0;
   private usePublicSlotFallback = false;
+  private primaryRpcCooldownUntil = 0;
   private slotTimer: ReturnType<typeof setTimeout> | null = null;
   private pumpTimer: ReturnType<typeof setTimeout> | null = null;
   private priceTimer: ReturnType<typeof setInterval> | null = null;
@@ -316,7 +317,9 @@ export class SolanaLiveFeed {
   // ---------- 1. Live Solana Mainnet Slot Stream ----------
   private connectSlotStream() {
     if (this.stopped) return;
-    const targetUrl = this.usePublicSlotFallback ? PUBLIC_SOLANA_WS : this.endpoints.wsUrl;
+    const backupHttp = (this.cp.configState().config.network.rpc_backup_urls ?? []).find((u) => u.startsWith('http'));
+    const fallbackWs = backupHttp ? backupHttp.replace(/^http/i, 'ws') : 'wss://solana-rpc.publicnode.com';
+    const targetUrl = this.usePublicSlotFallback ? fallbackWs : this.endpoints.wsUrl;
     const ws = new WebSocket(targetUrl);
     this.slotWs = ws;
 
@@ -1000,28 +1003,19 @@ export class SolanaLiveFeed {
     };
 
     const fetchPumpBuyAccounts = async (sig: string): Promise<string[] | null> => {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 1800);
       try {
-        const txRes = await fetch(rpcUrl, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          signal: ctrl.signal,
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'getTransaction',
-            params: [sig, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' }],
-          }),
-        });
-        if (!txRes.ok) return null;
-        const txJson = await txRes.json() as {
+        const txJson = await this.rpcPostWithFallback<{
           result?: {
             meta?: { innerInstructions?: Array<{ instructions?: Array<{ programId?: string; accounts?: string[] }> }> };
             transaction?: { message?: { instructions?: Array<{ programId?: string; accounts?: string[] }> } };
           } | null;
-        };
-        if (!txJson.result) return null;
+        }>({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'getTransaction',
+          params: [sig, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' }],
+        }, 2000);
+        if (!txJson?.result) return null;
         const allIx = [
           ...(txJson.result.transaction?.message?.instructions ?? []),
           ...(txJson.result.meta?.innerInstructions ?? []).flatMap((g) => g.instructions ?? []),
@@ -1038,8 +1032,6 @@ export class SolanaLiveFeed {
         return pumpIx?.accounts ?? null;
       } catch {
         return null;
-      } finally {
-        clearTimeout(t);
       }
     };
 
@@ -1310,46 +1302,31 @@ export class SolanaLiveFeed {
     slot: number,
     venue: FeedEvent['venue'],
   ) {
-    // Always use primary paid Helius HTTP RPC for live account lookup (never fall back to rate-limited public mainnet-beta HTTP).
-    const rpcUrl = this.endpoints.httpUrl;
     const fetchTx = async () => {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 3500);
-      try {
-        const r = await fetch(rpcUrl, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          signal: ctrl.signal,
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'getTransaction',
-            params: [signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' }],
-          }),
-        });
-        if (!r.ok) return null;
-        const j = await r.json() as {
-          result?: {
-            meta?: {
-              err: unknown;
-              preBalances?: number[];
-              postBalances?: number[];
-              preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } }>;
-              postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } }>;
-              innerInstructions?: Array<{ instructions?: Array<{ programId?: string; accounts?: string[] }> }>;
-            };
-            transaction?: {
+      const j = await this.rpcPostWithFallback<{
+        result?: {
+          meta?: {
+            err: unknown;
+            preBalances?: number[];
+            postBalances?: number[];
+            preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } }>;
+            postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } }>;
+            innerInstructions?: Array<{ instructions?: Array<{ programId?: string; accounts?: string[] }> }>;
+          };
+          transaction?: {
             message?: {
               accountKeys?: Array<string | { pubkey: string }>;
               instructions?: Array<{ programId?: string; accounts?: string[] }>;
             };
           };
-          } | null;
-        };
-        return j.result ?? null;
-      } finally {
-        clearTimeout(t);
-      }
+        } | null;
+      }>({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getTransaction',
+        params: [signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' }],
+      }, 3500);
+      return j?.result ?? null;
     };
 
     try {
@@ -1686,23 +1663,13 @@ export class SolanaLiveFeed {
     if (targets.length === 0) return;
     this.inFlightCurvePoll = true;
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 1500);
-      const r = await fetch(this.endpoints.httpUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'getMultipleAccounts',
-          params: [targets.map((x) => x.curve), { encoding: 'base64', commitment: 'processed' }],
-        }),
-        signal: ctrl.signal,
-      });
-      clearTimeout(t);
-      if (!r.ok) return;
-      const json = (await r.json()) as { result?: { value?: ({ data?: [string, string] } | null)[] } };
-      const vals = json.result?.value;
+      const json = await this.rpcPostWithFallback<{ result?: { value?: ({ data?: [string, string] } | null)[] } }>({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getMultipleAccounts',
+        params: [targets.map((x) => x.curve), { encoding: 'base64', commitment: 'processed' }],
+      }, 2000);
+      const vals = json?.result?.value;
       if (!Array.isArray(vals)) return;
       let anyChanged = false;
       for (let i = 0; i < targets.length; i++) {
@@ -2010,11 +1977,14 @@ export class SolanaLiveFeed {
 
   private rpcHttpCandidates(): string[] {
     const backups = this.cp.configState().config.network.rpc_backup_urls ?? [];
-    const list = [this.endpoints.httpUrl, ...backups, 'https://solana-rpc.publicnode.com', PUBLIC_SOLANA_HTTP];
+    const primaryHealthy = Date.now() >= this.primaryRpcCooldownUntil;
+    const list = primaryHealthy
+      ? [this.endpoints.httpUrl, ...backups, 'https://solana-rpc.publicnode.com', PUBLIC_SOLANA_HTTP]
+      : [...backups, 'https://solana-rpc.publicnode.com', PUBLIC_SOLANA_HTTP, this.endpoints.httpUrl];
     return [...new Set(list.filter((u) => typeof u === 'string' && u.startsWith('http')))];
   }
 
-  private async rpcPostWithFallback<T>(body: unknown, timeoutMs = 5000): Promise<T | null> {
+  private async rpcPostWithFallback<T>(body: unknown, timeoutMs = 4000): Promise<T | null> {
     const payload = JSON.stringify(body);
     for (const url of this.rpcHttpCandidates()) {
       try {
@@ -2024,7 +1994,12 @@ export class SolanaLiveFeed {
           body: payload,
           signal: AbortSignal.timeout(timeoutMs),
         });
-        if (!r.ok) continue;
+        if (!r.ok) {
+          if (url === this.endpoints.httpUrl && (r.status === 401 || r.status === 403 || r.status === 429)) {
+            this.primaryRpcCooldownUntil = Date.now() + 60_000;
+          }
+          continue;
+        }
         const j = await r.json() as T & { error?: unknown };
         if (j && typeof j === 'object' && 'error' in j && j.error) continue;
         return j;
